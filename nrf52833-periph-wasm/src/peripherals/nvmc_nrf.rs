@@ -122,7 +122,13 @@ impl Peripheral for Nvmc {
     }
     fn write(&mut self, _sys: &System, offset: u32, value: u32) {
         match offset {
-            0x504 => self.config = value & 0x3,
+            0x504 => {
+                self.config = value & 0x3;
+                // Publish the memory-layer gate: WEN (1) lets guest flash
+                // stores through; EEN (2) lets the host erase pump fill
+                // 0xFF through the same path. REN (0) keeps flash read-only.
+                crate::system::nvmc_set_write_open(self.config != 0);
+            }
             0x508 => {
                 // ERASEPAGE is only meaningful with CONFIG=EEN, and never
                 // stages into a write-protected ACL region.
@@ -130,6 +136,7 @@ impl Peripheral for Nvmc {
                     let base = value & !0xFFF;
                     if !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
+                        crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -139,6 +146,7 @@ impl Peripheral for Nvmc {
                     let base = value & !0xFFF;
                     if !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
+                        crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -156,6 +164,7 @@ impl Peripheral for Nvmc {
                     let base = value & !0xFFF;
                     if !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
+                        crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -167,6 +176,7 @@ impl Peripheral for Nvmc {
                 // (silicon refuses rather than partially erasing).
                 if self.config == 2 && !self.acl_write_blocked(0, 0x80000) {
                     self.erase_pending = Some(0xFFFF_FFFF);
+                    crate::system::NVMC_ERASE_PENDING.store(0xFFFF_FFFF, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             0x800..=0x87F => {
@@ -226,6 +236,7 @@ pub fn take_erase(sys: &System) -> Option<u32> {
 /// enabled — same take→complete discipline as every DMA pump: post on
 /// completion, never on staging.
 pub fn complete_erase(sys: &System) {
+    crate::system::NVMC_ERASE_PENDING.store(0xFFFF_FFFF, std::sync::atomic::Ordering::Relaxed);
     with_nvmc(sys, |n| n.erase_pending = None);
     crate::sd_evt::post_flash_op(true);
 }
@@ -324,6 +335,41 @@ mod tests {
         // 2nd run: fresh defaults.
         let n2 = Nvmc::default();
         assert_eq!((n2.partial_cfg, n2.icachecnf), (0, 0));
+    }
+    #[test]
+    fn flash_program_passes_with_wen_eren() {
+        // MicroPython's filesystem (src/codal_port/microbitfs.c) uses
+        // flash_write_bytes() -> ordinary stores to internal flash with
+        // NVMC.CONFIG=WEN. The memory layer must commit those bytes,
+        // otherwise open(...,'w') returns success but listdir/import see
+        // nothing. REN still drops guest stores (real flash needs a
+        // program sequence), and the host erase pump can fill 0xFF while
+        // CONFIG=EEN through the same path.
+        let sys = test_dummy_system();
+        // Isolate the global gate from other NVMC tests in this process.
+        sys.p.write(&sys, 0x4001_E504, 4, 0);
+        let mut mem = crate::cpu::mem::FlatMemory::new(512 * 1024, 128 * 1024);
+        mem.load(&[0xFF, 0xFF, 0xFF, 0xFF], 0x0007_4000);
+        // REN (reset): guest store ignored.
+        assert_eq!(mem.read32(0x0007_4000), 0xFFFF_FFFF);
+        mem.write32(0x0007_4000, 0x1122_3344);
+        assert_eq!(mem.read32(0x0007_4000), 0xFFFF_FFFF, "REN: read-only");
+        // WEN: program word lands in flash.
+        sys.p.write(&sys, 0x4001_E504, 4, 1);
+        mem.write32(0x0007_4000, 0x1122_3344);
+        assert_eq!(mem.read32(0x0007_4000), 0x1122_3344, "WEN: program");
+        // Back to REN: stores ignored again.
+        sys.p.write(&sys, 0x4001_E504, 4, 0);
+        mem.write8(0x0007_4000, 0x99);
+        assert_eq!(mem.read8(0x0007_4000), 0x44, "REN again: ignored");
+        // EEN: host erase fill passes through (same host mem_write path).
+        sys.p.write(&sys, 0x4001_E504, 4, 2);
+        mem.erase_flash(0x0007_4000, 1);
+        assert_eq!(mem.read8(0x0007_4000), 0xFF, "EEN: erase fill");
+        // 2nd run: closing the gate leaves no leak.
+        sys.p.write(&sys, 0x4001_E504, 4, 0);
+        mem.write8(0x0007_4001, 0x77);
+        assert_eq!(mem.read8(0x0007_4001), 0x33);
     }
     #[test]
     fn acl_regions_sticky_and_block_erase() {

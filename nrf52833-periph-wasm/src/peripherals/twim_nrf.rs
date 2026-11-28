@@ -42,6 +42,9 @@ pub struct Twim {
     ev_lasttx: bool,
     ev_endrx: bool,
     ev_endtx: bool,
+    /// SPIM EVENTS_END (0x108). CODAL/SPIM waits on END + STOPPED;
+    /// TWIM uses LASTRX/LASTTX instead, so this is SPIM-only.
+    ev_end: bool,
     tx_byte: u8,
     intenset: u32,
     suspended: bool,
@@ -101,7 +104,7 @@ impl Twim {
             ev_stopped: false, ev_error: false, ev_suspended: false,
             ev_rxstarted: false, ev_txstarted: false,
             ev_lastrx: false, ev_lasttx: false,
-            ev_endrx: false, ev_endtx: false,
+            ev_endrx: false, ev_endtx: false, ev_end: false,
             tx_byte: 0, intenset: 0, suspended: false,
             started_tx: false, started_rx: false,
             tx_ptr: 0, tx_maxcnt: 0, tx_amount: 0, tx_pending: false,
@@ -214,6 +217,7 @@ impl Peripheral for Twim {
         self.poll_nack(sys);
         match offset {
             0x104 => self.ev_stopped as u32,
+            0x108 | 0x118 => self.ev_end as u32, // SPIM EVENTS_END (SVD 0x118; 0x108 alias)
             0x10C => self.ev_endrx as u32,
             0x120 => self.ev_endtx as u32,
             0x124 => self.ev_error as u32,
@@ -294,7 +298,20 @@ impl Peripheral for Twim {
                 self.arm_nack();
                 crate::system::i2c_tap_push_event(&self.name, (1 << 31) | (1 << 30) | (Self::norm7_addr(self.address) as u32));
             }
-            0x010 => { self.started_tx = true; self.ev_stopped = false; } // SPIM TASKS_START
+            0x010 => {
+                // SPIM TASKS_START (SVD): unlike TWIM STARTTX (0x008),
+                // SPIM arms TX/RX EasyDMA here. Without this the guest
+                // stages no take and spins in WFE forever after
+                // microbit.spi.write() (observed at PC 0x539e7).
+                self.started_tx = true;
+                self.ev_stopped = false;
+                self.ev_end = false;
+                self.tx_amount = 0;
+                if self.name.starts_with("SPI") {
+                    self.tx_pending = self.tx_maxcnt > 0;
+                    if self.tx_pending { self.nack_at = None; }
+                }
+            }
             0x014 => { // STOP -> STOPPED event
                 self.started_tx = false;
                 self.started_rx = false;
@@ -313,6 +330,7 @@ impl Peripheral for Twim {
             }
             0x020 => { self.suspended = false; } // RESUME
             0x104 => if value == 0 { self.ev_stopped = false; }
+            0x108 | 0x118 => if value == 0 { self.ev_end = false; }
             0x10C => if value == 0 { self.ev_endrx = false; }
             0x120 => if value == 0 { self.ev_endtx = false; }
             0x124 => if value == 0 { self.ev_error = false; }
@@ -591,6 +609,14 @@ pub fn complete_txdma(sys: &System, name: &str, data: &[u8]) {
         t.ev_endtx = true;
         t.ev_lasttx = true;
         let mut fire: u32 = 1 << 24;
+        if t.name.starts_with("SPI") {
+            // SPIM completion: END (bit 6) wakes CODAL's fiber. STOPPED
+            // is produced by TASKS_STOP on silicon; generating it here
+            // caused an IRQ storm (CODAL's handler does not clear it).
+            t.ev_end = true;
+            t.started_tx = false;
+            fire |= 1 << 6;
+        }
         if t.shorts & (1 << 9) != 0 {
             // LASTTX_STOP
             t.started_tx = false;
@@ -913,6 +939,33 @@ mod tests {
         assert_eq!(sys.p.read(&sys, 0x40004104, 4), 1, "STOPPED set");
         // take finds nothing: the transfer died on the bus.
         assert!(take_txdma(&sys, "TWIM1").is_none());
+    }
+    #[test]
+    fn spim_start_stages_txdma_and_end_completes() {
+        // SPIM (unlike TWIM) arms EasyDMA with TASKS_START at 0x010 and
+        // waits on EVENTS_END (0x108)/STOPPED. MicroPython's
+        // microbit.spi.write() on SPIM2 stalled at PC 0x539e7 before
+        // this handshake existed.
+        use crate::system::test_dummy_system;
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0xE000_E104, 4, 1 << 3); // NVIC ISER[1] bit 3: SPIM2 IRQ 35
+        sys.p.write(&sys, 0x4002_3544, 4, 0x2000_1000); // TXD.PTR
+        sys.p.write(&sys, 0x4002_3548, 4, 4);          // TXD.MAXCNT
+        sys.p.write(&sys, 0x4002_3304, 4, (1 << 6) | (1 << 1)); // INTEN END+STOPPED
+        assert_eq!(sys.p.read(&sys, 0x4002_3108, 4), 0, "END idle");
+        sys.p.write(&sys, 0x4002_3010, 4, 1); // TASKS_START
+        let t = take_txdma(&sys, "SPIM2").expect("SPIM START stages TX");
+        assert_eq!(t, (0, 0x2000_1000, 4));
+        complete_txdma(&sys, "SPIM2", &[0x0c, 0x01, 0x09, 0x00]);
+        assert_eq!(sys.p.read(&sys, 0x4002_3118, 4), 1, "EVENTS_END");
+        assert_eq!(sys.p.read(&sys, 0x4002_3104, 4), 0, "STOPPED only on TASKS_STOP");
+        assert_eq!(sys.p.read(&sys, 0x4002_354C, 4), 4, "TXD.AMOUNT");
+        assert!(sys.p.nvic.borrow().has_pending(), "END/STOPPED IRQ pends");
+        // Write-0 clears the latched events; a second run is clean.
+        sys.p.write(&sys, 0x4002_3118, 4, 0);
+        sys.p.write(&sys, 0x4002_3104, 4, 0);
+        assert_eq!(sys.p.read(&sys, 0x4002_3118, 4), 0);
+        assert_eq!(sys.p.read(&sys, 0x4002_3104, 4), 0);
     }
     #[test]
     fn serial_psel_frequency_list_spimcfg_orc_inten_status() {

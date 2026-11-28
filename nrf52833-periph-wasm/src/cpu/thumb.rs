@@ -1523,6 +1523,16 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, op: u16, pc
                 return cpu.fault.is_none();
             }
         }
+        // SoC flash SVCs (S132 nrf_soc.h 0x28/0x29). MicroPython's
+        // filesystem uses sd_flash_write/page_erase instead of poking
+        // NVMC; without these the write silently vanished.
+        let mut fr = [0u32; 13];
+        fr.copy_from_slice(&cpu.regs.r[0..13]);
+        if let Some(r0) = crate::sd_flash::handle_svc(svc, &fr, &mut *mem) {
+            cpu.regs.r[0] = r0;
+            adv(cpu, pc, 2);
+            return cpu.fault.is_none();
+        }
         if svc == crate::sd_evt::SVC_SOC_EVT_GET {
             if let Some(r0) = crate::sd_evt::handle_evt_get(mem, cpu.regs.r[0]) {
                 cpu.regs.r[0] = r0;

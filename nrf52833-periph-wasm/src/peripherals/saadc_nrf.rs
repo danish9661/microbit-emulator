@@ -36,6 +36,17 @@ pub struct Saadc {
     ch_pselp: [u32; 8],
     ch_pseln: [u32; 8],
     ch_config: [u32; 8],
+    /// Host-settable analog source, in raw 12-bit result counts. The JS
+    /// driver owns the analog world (volts → counts); this is the count
+    /// latch each *configured* channel samples on START/SAMPLE, and what
+    /// the per-channel RESULT registers read until the next conversion.
+    analog_count: [u16; 8],
+    /// CH[n].RESULT @ 0x610+4n (single-sample conversion latch). Unlike
+    /// the RESULT EasyDMA window (PTR/MAXCNT at 0x62C+), this register is
+    /// what CODAL's blocking `AnalogIn::read()` consumes — MicroPython's
+    /// `pin0.read_analog()` reads RESULT[0] (and RESULT[1]) directly, so
+    /// the fixed-bin DMA path alone can never feed it.
+    ch_result: [u16; 8],
     ch_limlo: [i16; 8],
     ch_limhi: [i16; 8],
     resolution: u32,
@@ -71,6 +82,7 @@ impl Default for Saadc {
                ev_stopped: false, ev_limith: [false; 8], ev_limitl: [false; 8],
                intenset: 0, busy: false, ch_pselp: [0xFFFFFFFF; 8], ch_pseln: [0xFFFFFFFF; 8],
                ch_config: [0; 8], ch_limlo: [0; 8], ch_limhi: [0; 8],
+               analog_count: [0; 8], ch_result: [0; 8],
                resolution: 1, oversample: 0, samplerate: 0,
                res_ptr: 0, res_maxcnt: 0, res_amount: 0, res_pending: false,
                res_ready_at: 0 }
@@ -84,6 +96,17 @@ impl Saadc {
     fn fire(&self, sys: &System, bit: u32) {
         if self.intenset & bit != 0 {
             sys.p.nvic.borrow_mut().set_intr_pending(7);
+        }
+    }
+    /// Fire one conversion for every channel whose PSELP is programmed
+    /// (0xFFFF = disconnected, the nRF reset value). The host-supplied
+    /// count becomes that channel's single-sample RESULT latch; channels
+    /// left disconnected keep their previous result, like silicon.
+    fn latch_channel_results(&mut self) {
+        for n in 0..8 {
+            if self.ch_pselp[n] != 0xFFFF_FFFF {
+                self.ch_result[n] = self.analog_count[n];
+            }
         }
     }
 }
@@ -132,6 +155,13 @@ impl Peripheral for Saadc {
             0x5F0 => self.resolution,
             0x5F4 => self.oversample,
             0x5F8 => self.samplerate,
+            // CH[n].RESULT single-sample latch. Stride 4, n=0..7; the
+            // last word (0x62C) is the RESULT EasyDMA PTR, so the map
+            // stops at 0x628 (the 8th channel's latch is not addressable
+            // without aliasing PTR — no guest uses CH7 here).
+            0x610..=0x62B if (offset - 0x610) & 3 == 0 => {
+                self.ch_result[((offset - 0x610) >> 2) as usize] as u32
+            }
             0x62C => self.res_ptr,
             0x630 => self.res_maxcnt,
             0x634 => self.res_amount,
@@ -140,8 +170,18 @@ impl Peripheral for Saadc {
     }
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         match offset {
-            0x000 => { self.ev_started = true; self.busy = true; self.fire(sys, 1); }
+            0x000 => {
+                self.ev_started = true;
+                self.busy = true;
+                self.latch_channel_results();
+                self.fire(sys, 1);
+            }
             0x004 => {
+                // One conversion per configured channel: refresh the
+                // per-channel RESULT latch from the host analog source.
+                // This runs on BOTH paths; the MAXCNT branch below still
+                // stages the fixed-bin EasyDMA transfer unchanged.
+                self.latch_channel_results();
                 if self.res_maxcnt > 0 {
                     self.res_pending = true; // driver completes
                     self.res_amount = 0;
@@ -209,6 +249,30 @@ impl Peripheral for Saadc {
             0x62C => self.res_ptr = value,
             0x630 => self.res_maxcnt = value & 0x7FFF,
             _ => {}
+        }
+    }
+}
+
+/// Host injects the analog source for one SAADC channel, in raw 12-bit
+/// result counts. The value is visible immediately through CH[n].RESULT
+/// (CODAL/MicroPython reads that register *before* triggering a new
+/// conversion) and is re-latched on every START/SAMPLE while PSELP is
+/// programmed. The fixed-bin EasyDMA path is untouched.
+pub fn set_analog_count(sys: &System, ch: usize, count: u16) {
+    if ch >= 8 {
+        return;
+    }
+    for slot in &sys.p.peripherals {
+        if slot.start == 0x4000_7000 {
+            let mut b = match slot.peripheral.try_borrow_mut() {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            if let Some(s) = b.as_any_mut().downcast_mut::<Saadc>() {
+                s.analog_count[ch] = count;
+                s.ch_result[ch] = count;
+            }
+            return;
         }
     }
 }
@@ -416,6 +480,67 @@ mod tests {
         sys.p.write(&sys, 0x40007004, 4, 1);
         complete_result(&sys, 1);
         assert!(sys.p.nvic.borrow().has_pending(), "END IRQ pends");
+    }
+    #[test]
+    fn per_channel_result_and_host_analog_latch() {
+        // MicroPython's blocking AnalogIn reads CH[n].RESULT at 0x610+4n
+        // (trace: 0x40007610 / 0x40007614) before triggering conversion.
+        // The host owns the analog world; injecting counts must show up
+        // there immediately and be re-latched by a configured channel's
+        // START/SAMPLE, while disconnected channels keep their result.
+        let sys = test_dummy_system();
+        // Fresh defaults: all channels disconnected, all results zero.
+        let fresh = Saadc::default();
+        assert_eq!(fresh.ch_result, [0; 8]);
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 0, "RESULT[0] at reset");
+        assert_eq!(sys.p.read(&sys, 0x40007614, 4), 0, "RESULT[1] at reset");
+        // Host injects 1877 counts on CH0, 683 on CH1.
+        set_analog_count(&sys, 0, 1877);
+        set_analog_count(&sys, 1, 683);
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 1877, "RESULT[0] host latch");
+        assert_eq!(sys.p.read(&sys, 0x40007614, 4), 683, "RESULT[1] host latch");
+        // Arm CH0 only (CH1 left at its reset 0xFFFF = disconnected).
+        sys.p.write(&sys, 0x40007510, 4, 1); // CH0.PSELP = AIN0
+        // Re-inject new counts; only START/SAMPLE commits them to RESULT.
+        set_analog_count(&sys, 0, 1000);
+        set_analog_count(&sys, 1, 4000);
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 1000, "set is immediate");
+        sys.p.write(&sys, 0x40007004, 4, 1); // SAMPLE (MAXCNT==0 path)
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 1000, "CH0 latched");
+        assert_eq!(sys.p.read(&sys, 0x40007614, 4), 4000, "CH1 host value kept");
+        // START also latches for configured channels; CH1 (disconnected)
+        // keeps the value the host last injected rather than following
+        // CH0's source.
+        set_analog_count(&sys, 0, 2048);
+        sys.p.write(&sys, 0x40007000, 4, 1); // START
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 2048, "START latches CH0");
+        assert_eq!(sys.p.read(&sys, 0x40007614, 4), 4000, "CH1 still disconnected");
+        // Bad channel is ignored, no panic / no result change.
+        set_analog_count(&sys, 9, 0x1234);
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 2048);
+    }
+    #[test]
+    fn analog_latch_keeps_fixed_bin_dma_path() {
+        // The P164 fixed-bin injection recipe (take → mem_write →
+        // complete) must keep working with the new per-channel latch.
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0x40007510, 4, 1); // CH0.PSELP
+        set_analog_count(&sys, 0, 1877);
+        sys.p.write(&sys, 0x4000762C, 4, 0x20002000);
+        sys.p.write(&sys, 0x40007630, 4, 2);
+        sys.p.write(&sys, 0x40007500, 4, 1);
+        sys.p.write(&sys, 0x40007000, 4, 1);
+        sys.p.write(&sys, 0x40007004, 4, 1);
+        assert_eq!(sys.p.read(&sys, 0x40007610, 4), 1877, "latch on SAMPLE");
+        crate::system::INSTRUCTION_COUNT.fetch_add(2 * 768, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(take_result(&sys), Some((0x20002000, 2)), "DMA still staged");
+        complete_result(&sys, 2);
+        assert_eq!(sys.p.read(&sys, 0x40007634, 4), 2, "AMOUNT");
+        assert_eq!(sys.p.read(&sys, 0x40007104, 4), 1, "END");
+        // 2nd run on a fresh system: no leaked count/result.
+        let sys2 = test_dummy_system();
+        assert_eq!(sys2.p.read(&sys2, 0x40007610, 4), 0, "fresh: no leak");
+        assert!(take_result(&sys2).is_none(), "fresh: no staged DMA");
     }
     #[test]
     fn status_busy_latch_and_inten_absolute() {

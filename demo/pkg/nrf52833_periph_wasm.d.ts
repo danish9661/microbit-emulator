@@ -8,6 +8,10 @@ export class WasmCpu {
     fault_op1(): number;
     fault_op2(): number;
     fault_pc(): number;
+    /**
+     * Driver-side flash erase fill (bypasses guest AND-only programming).
+     */
+    flash_fill(addr: number, len: number, val: number): void;
     get_basepri(): number;
     get_control(): number;
     get_faultmask(): number;
@@ -693,6 +697,14 @@ export function saadc_check_limits(ch: number, value: number): void;
 
 export function saadc_complete_result(amount: number): void;
 
+/**
+ * Inject the host-owned analog source for SAADC channel `ch` in raw
+ * 12-bit counts (0..4095). CODAL's blocking AnalogIn (MicroPython
+ * `pin.read_analog()`) reads CH[n].RESULT directly, so the host must be
+ * able to set that latch; the fixed-bin EasyDMA result path is unchanged.
+ */
+export function saadc_set_analog_count(ch: number, count: number): void;
+
 export function saadc_take_result(): Uint32Array;
 
 /**
@@ -960,6 +972,7 @@ export interface InitOutput {
     readonly reset_state: () => void;
     readonly saadc_check_limits: (a: number, b: number) => void;
     readonly saadc_complete_result: (a: number) => void;
+    readonly saadc_set_analog_count: (a: number, b: number) => void;
     readonly saadc_take_result: (a: number) => void;
     readonly sd_evt_queue_len: () => number;
     readonly set_intr_pending: (a: number) => void;
@@ -998,6 +1011,7 @@ export interface InitOutput {
     readonly wasmcpu_fault_op1: (a: number) => number;
     readonly wasmcpu_fault_op2: (a: number) => number;
     readonly wasmcpu_fault_pc: (a: number) => number;
+    readonly wasmcpu_flash_fill: (a: number, b: number, c: number, d: number) => void;
     readonly wasmcpu_get_basepri: (a: number) => number;
     readonly wasmcpu_get_control: (a: number) => number;
     readonly wasmcpu_get_faultmask: (a: number) => number;

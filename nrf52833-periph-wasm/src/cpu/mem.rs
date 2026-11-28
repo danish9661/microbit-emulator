@@ -1,6 +1,8 @@
 use std::cell::Cell;
 
 pub trait Memory {
+    /// Driver-side erase fill (raw 0xFF, bypasses AND-only programming).
+    fn erase_flash(&mut self, addr: u32, len: u32);
     fn read8(&self, addr: u32) -> u8;
     fn read16(&self, addr: u32) -> u16;
     fn read32(&self, addr: u32) -> u32;
@@ -50,10 +52,11 @@ fn is_periph(addr: u32) -> bool {
 /// process-wide `SYS` instance (which `init`/`init_svd` installs before any
 /// `WasmCpu` is created).
 ///
-/// Flash is execute/read-only for the guest: normal `write8` stores to flash
-/// are ignored (real flash needs an erase/program sequence, serviced by the
-/// JS flash driver). `load()` bypasses the protection
-/// and is the only way to get firmware into flash.
+/// Flash is execute/read-only for the guest unless NVMC.CONFIG is WEN (1)
+/// or EEN (2): with REN (0) normal `write8` stores are ignored (real flash
+/// needs an erase/program sequence); with WEN they program the byte in
+/// place (MicroPython's filesystem relies on this). `load()` bypasses the
+/// protection and is the only way to get firmware into flash.
 pub struct FlatMemory {
     pub flash: Vec<u8>,
     pub ram: Vec<u8>,
@@ -95,6 +98,16 @@ impl FlatMemory {
         self.extra
             .iter()
             .position(|r| addr >= r.base && (addr - r.base) < r.data.len() as u32)
+    }
+
+    /// Host erase fill: set a flash range to 0xFF directly. This is the
+    /// driver-side erase path (take_erase -> fill -> complete_erase); it
+    /// bypasses the guest's AND-only program semantics deliberately.
+    pub fn flash_fill(&mut self, addr: u32, len: usize, val: u8) {
+        if let Some(off) = self.flash_offset(addr) {
+            let end = off.saturating_add(len).min(self.flash.len());
+            for b in &mut self.flash[off..end] { *b = val; }
+        }
     }
 
     /// Map a zeroed extra region in bulk. `load()` builds regions byte by
@@ -301,6 +314,7 @@ impl FlatMemory {
 }
 
 impl Memory for FlatMemory {
+    fn erase_flash(&mut self, addr: u32, len: u32) { self.flash_fill(addr, len as usize, 0xff); }
     fn read8(&self, addr: u32) -> u8 {
         if is_periph(addr) {
             // MPU first: a faulting access must not reach model side
@@ -417,13 +431,38 @@ impl Memory for FlatMemory {
             return;
         }
         if self.in_flash(addr) {
-            // MPU first (an RX-mapped flash write faults on silicon),
-            // then flash protection: guest stores are ignored (see docs).
+            // MPU first (an RX-mapped flash write faults on silicon).
             if self.mpu_deny(addr, 1, true) {
                 return;
             }
-            // flash protection: guest stores are ignored (see struct docs)
+            // Lazy page erase: NVMC.ERASEPAGE staged a page but the
+            // model reports READY=1 immediately, so guest code can
+            // program the page before the host pump drains take_erase.
+            // Apply the erase on first access to that page to keep
+            // erase->program ordering deterministic.
+            let ep = crate::system::NVMC_ERASE_PENDING.load(std::sync::atomic::Ordering::Relaxed);
+            if ep != 0xFFFF_FFFF && addr >= ep && addr.wrapping_sub(ep) < 4096 {
+                let base = (ep - self.flash_base) as usize;
+                for b in &mut self.flash[base..base + 4096] { *b = 0xff; }
+                crate::system::NVMC_ERASE_PENDING.store(0xFFFF_FFFF, std::sync::atomic::Ordering::Relaxed);
+            }
             self.watch(addr, true);
+            // Flash program pass (NVMC.CONFIG != REN). MicroPython's MBFS
+            // issues ordinary stores to flash with CONFIG=WEN; without
+            // this arm they were silently dropped, so `open(...,'w')`
+            // reported success but `os.listdir()`/`import` saw nothing.
+            // REN keeps the legacy read-only behavior (real flash needs
+            // an erase/program sequence), so ordinary firmware stores
+            // into its own image are still ignored.
+            if crate::system::nvmc_write_open() {
+                let off = self.flash_offset(addr).unwrap();
+                // Flash programs with AND semantics: a 1 bit cannot be
+                // set again. `flash_write_byte()` writes 0xFFFFFFxx to an
+                // aligned word to touch one byte; writing raw bytes here
+                // erased the other bytes (and the FILE_START marker), so
+                // MicroPython's filesystem never saw its own files.
+                self.flash[off] &= v;
+            }
         } else if self.in_ram(addr) {
             if self.mpu_deny(addr, 1, true) {
                 return;

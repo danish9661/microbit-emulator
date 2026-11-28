@@ -114,6 +114,18 @@ pub fn acl_armed() -> bool {
 pub fn acl_set_armed(v: bool) {
     ACL_ARMED.store(v, Ordering::Relaxed)
 }
+// NVMC flash-program gate: one atomic load per flash store (same shape as
+// MWU/ACL). NVMC.CONFIG 0 = REN (guest stores ignored — real flash needs a
+// program sequence), 1 = WEN, 2 = EEN. MicroPython's filesystem programs
+// flash while CONFIG=WEN; the host erase pump fills 0xFF while CONFIG=EEN,
+// so both non-REN modes accept the store.
+static NVMC_WRITE_OPEN: AtomicBool = AtomicBool::new(false);
+pub fn nvmc_write_open() -> bool { NVMC_WRITE_OPEN.load(Ordering::Relaxed) }
+pub fn nvmc_set_write_open(v: bool) { NVMC_WRITE_OPEN.store(v, Ordering::Relaxed) }
+/// Page base of an ERASEPAGE staged this frame, applied lazily by the
+/// memory layer before the first subsequent flash access (READY is
+/// always 1 in the model, so guest code does not wait for the pump).
+pub static NVMC_ERASE_PENDING: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
 // MPU master-enable latch (MPU_CTRL.ENABLE write). Level semantics follow
 // the register: clearing ENABLE clears this. The driver halts while set —
 // protection is not enforced, so running on would be silently wrong.
@@ -484,6 +496,8 @@ pub fn reset_globals() {
     MPU_ENABLED.store(false, Relaxed);
     MWU_ARMED.store(false, Relaxed);
     ACL_ARMED.store(false, Relaxed);
+    NVMC_WRITE_OPEN.store(false, Relaxed);
+    NVMC_ERASE_PENDING.store(0xFFFF_FFFF, Relaxed);
     MPU_FAULT_VALID.store(false, Relaxed);
     ALIGN_FAULT_VALID.store(false, Relaxed);
     BUS_FAULT_VALID.store(false, Relaxed);

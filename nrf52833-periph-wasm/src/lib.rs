@@ -7,6 +7,8 @@ pub mod ext_devices;
 pub mod cpu;
 pub mod sd_ble;
 pub mod sd_evt;
+/// SoC flash SVC face (sd_flash_write/page_erase) used by MicroPython's MBFS.
+pub mod sd_flash;
 pub mod smp_crypto;
 
 use system::WasmSystem;
@@ -390,6 +392,15 @@ pub fn twim_take_rxdma(peripheral: &str) -> Vec<u32> {
 #[wasm_bindgen]
 pub fn twim_complete_rxdma(peripheral: &str, amount: u32) {
     crate::peripherals::twim_nrf::complete_rxdma(sys(), peripheral, amount);
+}
+
+/// Inject the host-owned analog source for SAADC channel `ch` in raw
+/// 12-bit counts (0..4095). CODAL's blocking AnalogIn (MicroPython
+/// `pin.read_analog()`) reads CH[n].RESULT directly, so the host must be
+/// able to set that latch; the fixed-bin EasyDMA result path is unchanged.
+#[wasm_bindgen]
+pub fn saadc_set_analog_count(ch: usize, count: u16) {
+    crate::peripherals::saadc_nrf::set_analog_count(sys(), ch, count);
 }
 
 #[wasm_bindgen]
@@ -1495,6 +1506,10 @@ impl WasmCpu {
     }
     pub fn mem_write(&mut self, addr: u32, data: &[u8]) {
         for (i, &b) in data.iter().enumerate() { self.mem.write8(addr.wrapping_add(i as u32), b); }
+    }
+    /// Driver-side flash erase fill (bypasses guest AND-only programming).
+    pub fn flash_fill(&mut self, addr: u32, len: u32, val: u8) {
+        self.mem.flash_fill(addr, len as usize, val);
     }
     /// External-master I2C write to our TWIS slave at `base`/`addr7`.
     /// Returns bytes accepted (0 on NACK/overflow; see error events).

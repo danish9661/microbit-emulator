@@ -40,6 +40,15 @@ export class WasmCpu {
         return ret >>> 0;
     }
     /**
+     * Driver-side flash erase fill (bypasses guest AND-only programming).
+     * @param {number} addr
+     * @param {number} len
+     * @param {number} val
+     */
+    flash_fill(addr, len, val) {
+        wasm.wasmcpu_flash_fill(this.__wbg_ptr, addr, len, val);
+    }
+    /**
      * @returns {number}
      */
     get_basepri() {
@@ -2188,6 +2197,18 @@ export function saadc_check_limits(ch, value) {
  */
 export function saadc_complete_result(amount) {
     wasm.saadc_complete_result(amount);
+}
+
+/**
+ * Inject the host-owned analog source for SAADC channel `ch` in raw
+ * 12-bit counts (0..4095). CODAL's blocking AnalogIn (MicroPython
+ * `pin.read_analog()`) reads CH[n].RESULT directly, so the host must be
+ * able to set that latch; the fixed-bin EasyDMA result path is unchanged.
+ * @param {number} ch
+ * @param {number} count
+ */
+export function saadc_set_analog_count(ch, count) {
+    wasm.saadc_set_analog_count(ch, count);
 }
 
 /**
