@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU8, Ordering};
 // SoftDevice BLE SVC service: GAP + GATTS + GATTC over the Bumble air bridge.
 //
 // SCOPE: this is the "same GATT treatment for the SoftDevice stack
@@ -126,6 +127,13 @@ use crate::cpu::mem::Memory;
 use crate::system::System;
 
 // ---- SVC numbers (S132 enum positions) ----
+/// Deterministic virtual-air path loss (dB). The owner link-budget
+/// helper already maps TX dBm minus path loss to RSSI; this makes the
+/// loss host-settable so the BLE cell can assert numeric variation.
+static AIR_PATH_LOSS_DB: AtomicU8 = AtomicU8::new(40);
+pub fn set_air_path_loss_db(db: u8) { AIR_PATH_LOSS_DB.store(db, Ordering::Relaxed); }
+pub fn air_path_loss_db() -> u8 { AIR_PATH_LOSS_DB.load(Ordering::Relaxed) }
+
 pub const SVC_BLE_ENABLE: u8 = 0x60;
 pub const SVC_BLE_EVT_GET: u8 = 0x61;
 pub const SVC_BLE_TX_PACKET_COUNT_GET: u8 = 0x62;
@@ -3054,6 +3062,19 @@ pub fn complete_rssi(conn: u16, rssi: i8) {
     });
 }
 
+/// Complete a GAP RSSI sample from the deterministic link budget:
+/// programmed TX power (S132-legal dBm set) minus host-set path loss,
+/// clamped to [-127, 0] by the owner's shared `radio_air_rssi_dbm`
+/// formula. This is an approximation of free-space path loss — not
+/// spectrum, multipath or silicon radio timing.
+pub fn complete_rssi_with_path_loss(conn: u16) -> i8 {
+    let tx = with_sd_ble(|s| s.tx_power_dbm);
+    let loss = air_path_loss_db() as i32;
+    let rssi = (tx as i32 - loss).clamp(-127, 0) as i8;
+    complete_rssi(conn, rssi);
+    rssi
+}
+
 /// Complete a pairing handshake the driver ran over air: marks the
 /// link bonded+encrypted and posts AUTH_STATUS (success) plus
 /// CONN_SEC_UPDATE, like silicon after SMP completes. The handshake
@@ -5172,4 +5193,35 @@ mod tests {
         assert_eq!(handle_svc(&sys, &mut mem, SVC_GATTC_READ, &r), Some(NRF_SUCCESS));
         let _ = take_job();
     }
+    #[test]
+    fn air_path_loss_and_bond_store_numeric() {
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        reset_for_test();
+        // Default 40 dB path loss, 0 dBm TX -> -40 dBm link budget.
+        assert_eq!(air_path_loss_db(), 40);
+        set_air_path_loss_db(57);
+        assert_eq!(air_path_loss_db(), 57);
+        let rssi = complete_rssi_with_path_loss(0x1234);
+        assert_eq!(rssi, -57, "0 dBm - 57 dB path loss");
+        set_air_path_loss_db(8);
+        assert_eq!(complete_rssi_with_path_loss(0x1234), -8, "host changes path loss");
+        set_air_path_loss_db(200);
+        assert_eq!(complete_rssi_with_path_loss(0x1234), -127, "clamped floor");
+        set_air_path_loss_db(40);
+        // Deterministic bond keys: store -> has -> read (58 bytes total).
+        let peer = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let master = [0xA5u8; 10];
+        let ltk = [0x5Au8; 16];
+        let irk = [0x3Cu8; 16];
+        let csrk = [0xC3u8; 16];
+        store_bond(peer, ltk, irk, csrk, master);
+        assert!(bond_has_keys(&peer, &master));
+        let (l, i, c, m) = bond_read_keys(&peer).expect("stored bond");
+        assert_eq!(l, ltk);
+        assert_eq!(i, irk);
+        assert_eq!(c, csrk);
+        assert_eq!(m, master);
+    }
+
 }

@@ -416,6 +416,14 @@ export function ble_adv_state() {
 /**
  * @returns {number}
  */
+export function ble_air_path_loss_db() {
+    const ret = wasm.ble_air_path_loss_db();
+    return ret;
+}
+
+/**
+ * @returns {number}
+ */
 export function ble_batt_level() {
     const ret = wasm.ble_batt_level();
     return ret;
@@ -681,6 +689,15 @@ export function ble_complete_rel_disc(conn, handles, uuids, starts, ends) {
  */
 export function ble_complete_rssi(conn, rssi) {
     wasm.ble_complete_rssi(conn, rssi);
+}
+
+/**
+ * @param {number} conn
+ * @returns {number}
+ */
+export function ble_complete_rssi_with_path_loss(conn) {
+    const ret = wasm.ble_complete_rssi_with_path_loss(conn);
+    return ret;
 }
 
 /**
@@ -1106,6 +1123,15 @@ export function ble_post_user_mem_request(conn, mem_type) {
 export function ble_queue_len() {
     const ret = wasm.ble_queue_len();
     return ret >>> 0;
+}
+
+/**
+ * Deterministic virtual-air path loss in dB. RSSI = programmed TX dBm
+ * minus this loss, clamped like the owner link-budget helper.
+ * @param {number} db
+ */
+export function ble_set_air_path_loss_db(db) {
+    wasm.ble_set_air_path_loss_db(db);
 }
 
 /**

@@ -72,6 +72,8 @@ export function ble_adv_peer_addr(): Uint8Array;
  */
 export function ble_adv_state(): Uint8Array;
 
+export function ble_air_path_loss_db(): number;
+
 export function ble_batt_level(): number;
 
 /**
@@ -176,6 +178,8 @@ export function ble_complete_rel_disc(conn: number, handles: Uint16Array, uuids:
  * Complete an RSSI sample: posts RSSI_CHANGED.
  */
 export function ble_complete_rssi(conn: number, rssi: number): void;
+
+export function ble_complete_rssi_with_path_loss(conn: number): number;
 
 /**
  * Complete a Service Changed indication: the peer confirmed the
@@ -349,6 +353,12 @@ export function ble_post_user_mem_release(conn: number, mem_type: number): boole
 export function ble_post_user_mem_request(conn: number, mem_type: number): boolean;
 
 export function ble_queue_len(): number;
+
+/**
+ * Deterministic virtual-air path loss in dB. RSSI = programmed TX dBm
+ * minus this loss, clamped like the owner link-budget helper.
+ */
+export function ble_set_air_path_loss_db(db: number): void;
 
 /**
  * f4 confirm value (LE 16B): peer/local public X coords (LE 32B
@@ -831,6 +841,7 @@ export interface InitOutput {
     readonly aar_take_job: (a: number) => void;
     readonly ble_adv_peer_addr: (a: number) => void;
     readonly ble_adv_state: (a: number) => void;
+    readonly ble_air_path_loss_db: () => number;
     readonly ble_batt_level: () => number;
     readonly ble_bond_has_keys: (a: number, b: number, c: number, d: number) => number;
     readonly ble_bond_read_keys: (a: number, b: number, c: number) => void;
@@ -851,6 +862,7 @@ export interface InitOutput {
     readonly ble_complete_prim_disc: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly ble_complete_rel_disc: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly ble_complete_rssi: (a: number, b: number) => void;
+    readonly ble_complete_rssi_with_path_loss: (a: number) => number;
     readonly ble_complete_service_changed: (a: number) => void;
     readonly ble_complete_tx_flow: (a: number) => void;
     readonly ble_complete_uuid_read: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
@@ -882,6 +894,7 @@ export interface InitOutput {
     readonly ble_post_user_mem_release: (a: number, b: number) => number;
     readonly ble_post_user_mem_request: (a: number, b: number) => number;
     readonly ble_queue_len: () => number;
+    readonly ble_set_air_path_loss_db: (a: number) => void;
     readonly ble_smp_f4: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly ble_smp_f5: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
     readonly ble_smp_f6: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => void;

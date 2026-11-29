@@ -1060,6 +1060,17 @@ pub fn ble_complete_rssi(conn: u16, rssi: i8) {
     crate::sd_ble::complete_rssi(conn, rssi);
 }
 
+/// Deterministic virtual-air path loss in dB. RSSI = programmed TX dBm
+/// minus this loss, clamped like the owner link-budget helper.
+#[wasm_bindgen]
+pub fn ble_set_air_path_loss_db(db: u8) { crate::sd_ble::set_air_path_loss_db(db); }
+#[wasm_bindgen]
+pub fn ble_air_path_loss_db() -> u8 { crate::sd_ble::air_path_loss_db() }
+#[wasm_bindgen]
+pub fn ble_complete_rssi_with_path_loss(conn: u16) -> i8 {
+    crate::sd_ble::complete_rssi_with_path_loss(conn)
+}
+
 /// Complete a GATTS HVX emission: posts HVC confirm.
 #[wasm_bindgen]
 pub fn ble_complete_hvx(conn: u16, handle: u16) {
