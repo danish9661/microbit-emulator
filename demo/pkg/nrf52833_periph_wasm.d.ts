@@ -72,6 +72,10 @@ export function ble_adv_peer_addr(): Uint8Array;
  */
 export function ble_adv_state(): Uint8Array;
 
+export function ble_air_frequency_mhz(ch: number): number;
+
+export function ble_air_model(): Uint8Array;
+
 export function ble_air_path_loss_db(): number;
 
 export function ble_batt_level(): number;
@@ -90,6 +94,8 @@ export function ble_bond_has_keys(peer: Uint8Array, master_id: Uint8Array): bool
  * from this instead of failing.
  */
 export function ble_bond_read_keys(peer: Uint8Array): Uint8Array;
+
+export function ble_clear_air_path_loss_db(): void;
 
 /**
  * Complete an attribute-info discovery: handles[i], uuids[i].
@@ -353,6 +359,10 @@ export function ble_post_user_mem_release(conn: number, mem_type: number): boole
 export function ble_post_user_mem_request(conn: number, mem_type: number): boolean;
 
 export function ble_queue_len(): number;
+
+export function ble_set_air_channel(ch: number): void;
+
+export function ble_set_air_distance_m(m: number): void;
 
 /**
  * Deterministic virtual-air path loss in dB. RSSI = programmed TX dBm
@@ -841,10 +851,13 @@ export interface InitOutput {
     readonly aar_take_job: (a: number) => void;
     readonly ble_adv_peer_addr: (a: number) => void;
     readonly ble_adv_state: (a: number) => void;
+    readonly ble_air_frequency_mhz: (a: number) => number;
+    readonly ble_air_model: (a: number) => void;
     readonly ble_air_path_loss_db: () => number;
     readonly ble_batt_level: () => number;
     readonly ble_bond_has_keys: (a: number, b: number, c: number, d: number) => number;
     readonly ble_bond_read_keys: (a: number, b: number, c: number) => void;
+    readonly ble_clear_air_path_loss_db: () => void;
     readonly ble_complete_attr_info_disc: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly ble_complete_char_disc: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly ble_complete_conn_param_update: (a: number) => void;
@@ -894,6 +907,8 @@ export interface InitOutput {
     readonly ble_post_user_mem_release: (a: number, b: number) => number;
     readonly ble_post_user_mem_request: (a: number, b: number) => number;
     readonly ble_queue_len: () => number;
+    readonly ble_set_air_channel: (a: number) => void;
+    readonly ble_set_air_distance_m: (a: number) => void;
     readonly ble_set_air_path_loss_db: (a: number) => void;
     readonly ble_smp_f4: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly ble_smp_f5: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;

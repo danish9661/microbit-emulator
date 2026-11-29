@@ -1067,6 +1067,16 @@ pub fn ble_set_air_path_loss_db(db: u8) { crate::sd_ble::set_air_path_loss_db(db
 #[wasm_bindgen]
 pub fn ble_air_path_loss_db() -> u8 { crate::sd_ble::air_path_loss_db() }
 #[wasm_bindgen]
+pub fn ble_set_air_distance_m(m: u16) { crate::sd_ble::set_air_distance_m(m); }
+#[wasm_bindgen]
+pub fn ble_set_air_channel(ch: u8) { crate::sd_ble::set_air_channel(ch); }
+#[wasm_bindgen]
+pub fn ble_clear_air_path_loss_db() { crate::sd_ble::clear_air_path_loss_db(); }
+#[wasm_bindgen]
+pub fn ble_air_frequency_mhz(ch: u8) -> u32 { crate::sd_ble::air_frequency_mhz(ch) }
+#[wasm_bindgen]
+pub fn ble_air_model() -> Vec<u8> { crate::sd_ble::air_model() }
+#[wasm_bindgen]
 pub fn ble_complete_rssi_with_path_loss(conn: u16) -> i8 {
     crate::sd_ble::complete_rssi_with_path_loss(conn)
 }

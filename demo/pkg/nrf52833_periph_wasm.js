@@ -414,6 +414,32 @@ export function ble_adv_state() {
 }
 
 /**
+ * @param {number} ch
+ * @returns {number}
+ */
+export function ble_air_frequency_mhz(ch) {
+    const ret = wasm.ble_air_frequency_mhz(ch);
+    return ret >>> 0;
+}
+
+/**
+ * @returns {Uint8Array}
+ */
+export function ble_air_model() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.ble_air_model(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
  * @returns {number}
  */
 export function ble_air_path_loss_db() {
@@ -468,6 +494,10 @@ export function ble_bond_read_keys(peer) {
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
     }
+}
+
+export function ble_clear_air_path_loss_db() {
+    wasm.ble_clear_air_path_loss_db();
 }
 
 /**
@@ -1123,6 +1153,20 @@ export function ble_post_user_mem_request(conn, mem_type) {
 export function ble_queue_len() {
     const ret = wasm.ble_queue_len();
     return ret >>> 0;
+}
+
+/**
+ * @param {number} ch
+ */
+export function ble_set_air_channel(ch) {
+    wasm.ble_set_air_channel(ch);
+}
+
+/**
+ * @param {number} m
+ */
+export function ble_set_air_distance_m(m) {
+    wasm.ble_set_air_distance_m(m);
 }
 
 /**

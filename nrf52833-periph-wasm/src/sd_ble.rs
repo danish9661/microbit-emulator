@@ -131,8 +131,74 @@ use crate::system::System;
 /// helper already maps TX dBm minus path loss to RSSI; this makes the
 /// loss host-settable so the BLE cell can assert numeric variation.
 static AIR_PATH_LOSS_DB: AtomicU8 = AtomicU8::new(40);
-pub fn set_air_path_loss_db(db: u8) { AIR_PATH_LOSS_DB.store(db, Ordering::Relaxed); }
-pub fn air_path_loss_db() -> u8 { AIR_PATH_LOSS_DB.load(Ordering::Relaxed) }
+/// false = derive loss from distance/channel (two-ray model), true =
+/// host-set explicit dB override (kept for the original path-loss cell).
+static AIR_LOSS_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AIR_DISTANCE_M: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+static AIR_CHANNEL: AtomicU8 = AtomicU8::new(0);
+pub fn set_air_path_loss_db(db: u8) {
+    AIR_PATH_LOSS_DB.store(db, Ordering::Relaxed);
+    AIR_LOSS_EXPLICIT.store(true, Ordering::Relaxed);
+}
+pub fn clear_air_path_loss_db() { AIR_LOSS_EXPLICIT.store(false, Ordering::Relaxed); }
+pub fn set_air_distance_m(m: u16) { AIR_DISTANCE_M.store(m.max(1), Ordering::Relaxed); }
+pub fn set_air_channel(ch: u8) { AIR_CHANNEL.store(ch.min(39), Ordering::Relaxed); }
+pub fn air_distance_m() -> u16 { AIR_DISTANCE_M.load(Ordering::Relaxed) }
+pub fn air_channel() -> u8 { AIR_CHANNEL.load(Ordering::Relaxed) }
+
+/// BLE data-channel RF frequency (MHz). Advertising channels 37/38/39
+/// map to 2402/2426/2480 per the Bluetooth Core spec.
+pub fn air_frequency_mhz(channel: u8) -> u32 {
+    match channel {
+        0..=36 => 2402 + 2 * channel as u32,
+        37 => 2402,
+        38 => 2426,
+        39 => 2480,
+        _ => 2402,
+    }
+}
+
+/// Bounded deterministic two-ray ground-reflection approximation:
+/// free-space path loss plus a specular ground reflection (direct +
+/// Γ=-1 reflected ray, antenna heights 1.0 m / 1.5 m) and a small
+/// channel-dependent loss. No random fading, no spectrum analyser,
+/// no silicon radio timing — a reproducible link-budget curve only.
+pub fn air_path_loss_computed_db(distance_m: u16, channel: u8) -> u8 {
+    let d = (distance_m.max(1) as f64).max(1.0);
+    let lambda = 299.792458 / air_frequency_mhz(channel) as f64;
+    let fspl = 20.0 * ((4.0 * std::f64::consts::PI * d) / lambda).log10();
+    let phase = (4.0 * std::f64::consts::PI * 1.0 * 1.5) / (lambda * d);
+    let amp2 = 2.0 * (1.0 - phase.cos()); // |1 - e^{jφ}|², Γ = -1
+    let fade = if amp2 > 1e-6 {
+        (-10.0 * amp2.log10()).clamp(0.0, 30.0)
+    } else { 30.0 };
+    let channel_db = (channel % 5) as f64;
+    (fspl + fade + channel_db).round().clamp(0.0, 255.0) as u8
+}
+
+pub fn air_path_loss_db() -> u8 {
+    if AIR_LOSS_EXPLICIT.load(Ordering::Relaxed) {
+        AIR_PATH_LOSS_DB.load(Ordering::Relaxed)
+    } else {
+        air_path_loss_computed_db(air_distance_m(), air_channel())
+    }
+}
+
+/// Host truth snapshot: [explicit, distance_lo, distance_hi, channel,
+/// frequency_lo, frequency_hi, path_loss_db, rssi_dbm(u8)].
+pub fn air_model() -> Vec<u8> {
+    let loss = air_path_loss_db();
+    let tx = with_sd_ble(|s| s.tx_power_dbm);
+    let rssi = (tx as i32 - loss as i32).clamp(-127, 0) as u8;
+    let d = air_distance_m();
+    let ch = air_channel();
+    let f = air_frequency_mhz(ch);
+    vec![
+        AIR_LOSS_EXPLICIT.load(Ordering::Relaxed) as u8,
+        (d & 0xff) as u8, (d >> 8) as u8, ch,
+        (f & 0xff) as u8, (f >> 8) as u8, loss, rssi,
+    ]
+}
 
 pub const SVC_BLE_ENABLE: u8 = 0x60;
 pub const SVC_BLE_EVT_GET: u8 = 0x61;
@@ -5198,8 +5264,11 @@ mod tests {
         let _g = lock_boot();
         let sys = test_dummy_system();
         reset_for_test();
-        // Default 40 dB path loss, 0 dBm TX -> -40 dBm link budget.
-        assert_eq!(air_path_loss_db(), 40);
+        // Default two-ray model at 1 m / channel 0 is bounded and >= FSPL.
+        clear_air_path_loss_db();
+        set_air_distance_m(1);
+        set_air_channel(0);
+        assert!(air_path_loss_db() >= 40, "two-ray default >= free space");
         set_air_path_loss_db(57);
         assert_eq!(air_path_loss_db(), 57);
         let rssi = complete_rssi_with_path_loss(0x1234);
@@ -5209,6 +5278,7 @@ mod tests {
         set_air_path_loss_db(200);
         assert_eq!(complete_rssi_with_path_loss(0x1234), -127, "clamped floor");
         set_air_path_loss_db(40);
+        clear_air_path_loss_db();
         // Deterministic bond keys: store -> has -> read (58 bytes total).
         let peer = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
         let master = [0xA5u8; 10];
@@ -5222,6 +5292,50 @@ mod tests {
         assert_eq!(i, irk);
         assert_eq!(c, csrk);
         assert_eq!(m, master);
+    }
+
+    #[test]
+    fn two_ray_air_model_distance_channel() {
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        reset_for_test();
+        clear_air_path_loss_db();
+        set_air_distance_m(1);
+        set_air_channel(0);
+        let l1 = air_path_loss_db();
+        let m1 = air_model();
+        assert_eq!(m1[4], (2402u32 & 0xff) as u8, "channel 0 = 2402 MHz low byte");
+        assert_eq!(m1[5], (2402u32 >> 8) as u8, "frequency high byte");
+        assert_eq!(m1[3], 0);
+        assert_eq!(m1[6], l1);
+        // Longer distance must increase deterministic loss (bounded).
+        set_air_distance_m(40);
+        let l40 = air_path_loss_db();
+        assert!(l40 > l1, "distance raises path loss: {l1} -> {l40}");
+        assert!(l40 <= 255);
+        // Channel changes frequency and loss; deterministic and repeatable.
+        set_air_distance_m(10);
+        set_air_channel(0);
+        let c0 = air_path_loss_db();
+        set_air_channel(39);
+        let c39 = air_path_loss_db();
+        assert_eq!(air_frequency_mhz(39), 2480);
+        assert_ne!(c0, c39, "channel-dependent loss");
+        set_air_channel(39);
+        assert_eq!(air_path_loss_db(), c39, "deterministic repeat");
+        // RSSI event still follows tx - loss with the clamped formula.
+        let r = complete_rssi_with_path_loss(0x1234);
+        assert_eq!(r, (0i32 - c39 as i32).clamp(-127, 0) as i8);
+        // Explicit override still wins, and clearing restores the model.
+        set_air_path_loss_db(57);
+        assert_eq!(air_path_loss_db(), 57);
+        assert_eq!(complete_rssi_with_path_loss(0x1234), -57);
+        clear_air_path_loss_db();
+        assert_eq!(air_path_loss_db(), c39);
+        set_air_path_loss_db(40);
+        clear_air_path_loss_db();
+        set_air_distance_m(1);
+        set_air_channel(0);
     }
 
 }

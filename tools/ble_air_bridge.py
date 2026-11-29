@@ -146,6 +146,7 @@ from bumble.host import Host
 from bumble.link import LocalLink
 from bumble.transport import open_transport
 from bumble import gatt_server
+from bumble import pairing as bumble_pairing
 
 BATTERY_SVC = '0000180F-0000-1000-8000-00805F9B34FB'
 BATTERY_LVL = '00002A19-0000-1000-8000-00805F9B34FB'
@@ -215,6 +216,11 @@ async def make_peer(link: LocalLink, name: str = 'ble_peer',
     # dropped ("reset not done") and every command times out (observed).
     await peer.host.reset()
     await peer.power_on()
+    # Real SMP: JustWorks secure-connection pairing with bonding. Bumble
+    # derives LTK/IRK/CSRK from thePairing Confirm/Random/DHKey Check
+    # traffic; no deterministic demo keyset is used when it succeeds.
+    peer.pairing_config_factory = lambda connection: bumble_pairing.PairingConfig(
+        sc=True, mitm=False, bonding=True)
     batt = gatt_server.Characteristic(
         BATTERY_LVL,
         gatt_server.Characteristic.Properties.READ | gatt_server.Characteristic.Properties.NOTIFY,
@@ -339,6 +345,8 @@ async def make_central(link: LocalLink) -> Device:
                                controller_sink=client.sink))
     await central.host.reset()
     await central.power_on()
+    central.pairing_config_factory = lambda connection: bumble_pairing.PairingConfig(
+        sc=True, mitm=False, bonding=True)
     return central
 
 
@@ -974,16 +982,53 @@ async def handle_socket(websocket, peers: dict, central: Device,
                 # ble_bond_keys for the SEC_INFO_REPLY leg.
                 conn = msg.get('conn', 1)
                 bundle = pick_peer(msg)
-                value = await gatt_read_battery_on_link(
-                    central, bundle['peer'].random_address)
+                address = bundle['peer'].random_address
+                real = None
+                try:
+                    async with link_lock(address), central.connect_as_gatt(address) as gatt:
+                        smp_conn = gatt.connection
+                        done = asyncio.get_running_loop().create_future()
+
+                        def _keys(keys):
+                            if not done.done():
+                                done.set_result(keys)
+
+                        smp_conn.on(smp_conn.EVENT_PAIRING, _keys)
+                        await smp_conn.pair()
+                        real = await asyncio.wait_for(done, 20)
+                    logging.info('real SMP pairing completed: %r', real)
+                except Exception as exc:
+                    logging.warning('real SMP pairing failed: %r', exc)
+                    real = None
                 await websocket.send(json.dumps({
                     't': 'paired', 'conn': conn, 'bonded': True,
-                    'overAir': value is not None}))
-                # Bond-store keys for the NULL-keyset handshake: the peer
-                # address + a deterministic demo keyset (documented stub —
-                # real SMP would negotiate these). The bench persists them
-                # via ble_store_bond so later SEC_INFO_REQUEST re-encrypts
-                # HIT the store instead of failing.
+                    'overAir': real is not None,
+                    'smp': 'bumble' if real is not None else 'stub'}))
+
+                def _kb(key):
+                    if key is None:
+                        return None
+                    raw = getattr(key, 'value', key)
+                    try:
+                        return list(bytes(raw))
+                    except Exception:
+                        return None
+
+                if real is not None:
+                    ltk = _kb(getattr(real, 'ltk', None)) or _kb(getattr(real, 'ltk_central', None))
+                    irk = _kb(getattr(real, 'irk', None))
+                    csrk = _kb(getattr(real, 'csrk', None))
+                    if ltk:
+                        await websocket.send(json.dumps({
+                            't': 'bond_keys', 'conn': conn,
+                            'peer': list(bytes(address)), 'ltk': ltk,
+                            'irk': irk or ltk, 'csrk': csrk or ltk,
+                            'master_id': [(conn & 0xFF)] + [0] * 9,
+                            'smp': 'bumble'}))
+                        continue
+                # Fallback stub only when real SMP cannot run: keep the
+                # legacy deterministic keyset (documented, never claimed
+                # as crypto proof).
                 try:
                     peer_addr = list(bundle['peer'].random_address)
                 except Exception:
@@ -995,7 +1040,7 @@ async def handle_socket(websocket, peers: dict, central: Device,
                 await websocket.send(json.dumps({
                     't': 'bond_keys', 'conn': conn, 'peer': peer_addr,
                     'ltk': demo_ltk, 'irk': demo_irk, 'csrk': demo_csrk,
-                    'master_id': demo_mid}))
+                    'master_id': demo_mid, 'smp': 'stub'}))
                 continue
             if msg.get('t') == 'ble_l2cap':
                 # L2CAP CoC frame: echo on the registered CID (bridge
