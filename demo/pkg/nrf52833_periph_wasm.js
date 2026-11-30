@@ -902,6 +902,54 @@ export function ble_lesc_public_key(own_priv_be) {
 }
 
 /**
+ * Read the LTK the guest stack derived through the owner ABI (SVC 0xC2
+ * mode 3 + 0xC3), for the both-sides equality proof against the air peer.
+ * @returns {Uint8Array}
+ */
+export function ble_owner_smp_guest_ltk() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.ble_owner_smp_guest_ltk(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
+ * Inject one raw SMP PDU for the guest stack to take via SVC 0xC0.
+ * @param {Uint8Array} pdu
+ */
+export function ble_owner_smp_pdu_inject(pdu) {
+    const ptr0 = passArray8ToWasm0(pdu, wasm.__wbindgen_export2);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.ble_owner_smp_pdu_inject(ptr0, len0);
+}
+
+/**
+ * Drain every raw SMP PDU the guest posted via SVC 0xC1. Each is prefixed
+ * by a one-byte length; empty when the guest posted nothing.
+ * @returns {Uint8Array}
+ */
+export function ble_owner_smp_take_post() {
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+        wasm.ble_owner_smp_take_post(retptr);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var v1 = getArrayU8FromWasm0(r0, r1).slice();
+        wasm.__wbindgen_export(r0, r1 * 1, 1);
+        return v1;
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+    }
+}
+
+/**
  * @param {Uint8Array} peer
  * @param {number} rssi
  * @param {boolean} scan_rsp

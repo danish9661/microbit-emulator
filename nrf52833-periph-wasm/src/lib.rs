@@ -1081,6 +1081,21 @@ pub fn ble_complete_rssi_with_path_loss(conn: u16) -> i8 {
     crate::sd_ble::complete_rssi_with_path_loss(conn)
 }
 
+// ---- Owner additive raw-SMP ABI (SVC 0xC0..0xC3 on the guest side;
+// these HOST exports shuttle the same PDUs to/from the guest stack). The
+// pinned S132 surface is untouched; see sd_ble.rs for the ABI layout. ----
+/// Inject one raw SMP PDU for the guest stack to take via SVC 0xC0.
+#[wasm_bindgen]
+pub fn ble_owner_smp_pdu_inject(pdu: &[u8]) { crate::sd_ble::owner_smp_inject(pdu.to_vec()); }
+/// Drain every raw SMP PDU the guest posted via SVC 0xC1. Each is prefixed
+/// by a one-byte length; empty when the guest posted nothing.
+#[wasm_bindgen]
+pub fn ble_owner_smp_take_post() -> Vec<u8> { crate::sd_ble::owner_smp_take_post() }
+/// Read the LTK the guest stack derived through the owner ABI (SVC 0xC2
+/// mode 3 + 0xC3), for the both-sides equality proof against the air peer.
+#[wasm_bindgen]
+pub fn ble_owner_smp_guest_ltk() -> Vec<u8> { crate::sd_ble::owner_smp_guest_ltk() }
+
 /// Complete a GATTS HVX emission: posts HVC confirm.
 #[wasm_bindgen]
 pub fn ble_complete_hvx(conn: u16, handle: u16) {

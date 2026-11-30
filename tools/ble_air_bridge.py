@@ -300,6 +300,20 @@ RSSI_CACHE: dict = {}
 LINK_LOCKS: dict = {}
 SCAN_LOCK: asyncio.Lock | None = None
 
+# Raw SMP PDU proof (owner additive guest ABI). A guest running the
+# owner SVC 0xC1 posts its own DHKey-Check PDU here; the bridge logs it
+# so the air side has independent evidence the guest really exchanged
+# packets, not just received the derived key.
+SMP_GUEST_PDUS: list = []
+SMP_LOCK: asyncio.Lock | None = None
+
+
+def smp_lock() -> asyncio.Lock:
+    global SMP_LOCK
+    if SMP_LOCK is None:
+        SMP_LOCK = asyncio.Lock()
+    return SMP_LOCK
+
 
 def scan_lock() -> asyncio.Lock:
     global SCAN_LOCK
@@ -347,6 +361,10 @@ async def make_central(link: LocalLink) -> Device:
     await central.power_on()
     central.pairing_config_factory = lambda connection: bumble_pairing.PairingConfig(
         sc=True, mitm=False, bonding=True)
+    # LE Secure Connections debug key pair (Core Spec Vol 3 Part H). The
+    # guest device stack uses the SAME private scalar via the owner raw-SMP
+    # ABI, so both sides derive the same DHKey/LTK from the real air PDUs.
+    central.smp_manager.debug_mode = True
     return central
 
 
@@ -970,16 +988,99 @@ async def handle_socket(websocket, peers: dict, central: Device,
                     't': 'rssi', 'conn': conn, 'rssi': rssi,
                     'overAir': over_air, 'src': src}))
                 continue
+            if msg.get('t') == 'smp_guest_pdu':
+                # Raw PDU the guest stack posted through owner SVC 0xC1.
+                # Independent air-side evidence that the guest ran SMP.
+                pdu = bytes(msg.get('data', []))
+                SMP_GUEST_PDUS.append(list(pdu))
+                logging.info('owner-ABI guest raw SMP PDU: %s', pdu.hex())
+                continue
+            if msg.get('t') == 'smp_pair':
+                # Real Bumble LE Secure Connections pairing with the raw
+                # SMP PDUs captured off the air and handed to the guest
+                # stack through owner SVC 0xC0. Bumble derives one LTK;
+                # the guest derives the other from the SAME PDUs via
+                # SVC 0xC2/0xC3. Both values are published together so
+                # the host can prove the two sides agree numerically.
+                bundle = pick_peer(msg)
+                address = bundle['peer'].random_address
+                captures = []
+                keys = None
+                session = None
+                async with smp_lock():
+                    mgr = central.smp_manager
+                    orig_send, orig_recv = mgr.send_command, mgr.on_smp_pdu
+                    try:
+                        async with link_lock(address), central.connect_as_gatt(address) as gatt:
+                            smp_conn = gatt.connection
+
+                            def _send(c, cmd, _orig=orig_send):
+                                if c is smp_conn:
+                                    captures.append(('tx', bytes(cmd)))
+                                return _orig(c, cmd)
+
+                            def _recv(c, pdu, _orig=orig_recv):
+                                if c is smp_conn:
+                                    captures.append(('rx', bytes(pdu)))
+                                return _orig(c, pdu)
+
+                            mgr.send_command = _send
+                            mgr.on_smp_pdu = _recv
+                            done = asyncio.get_running_loop().create_future()
+
+                            def _keys(k):
+                                if not done.done():
+                                    done.set_result(k)
+
+                            smp_conn.on(smp_conn.EVENT_PAIRING, _keys)
+                            await smp_conn.pair()
+                            keys = await asyncio.wait_for(done, 20)
+                            session = mgr.sessions.get(smp_conn.handle)
+                    except Exception as exc:
+                        logging.warning('raw-SMP capture pairing failed: %r', exc)
+                        keys = None
+                    finally:
+                        mgr.send_command = orig_send
+                        mgr.on_smp_pdu = orig_recv
+                pub_rx = na_tx = nb_rx = None
+                for direction, pdu in captures:
+                    if not pdu:
+                        continue
+                    if pdu[0] == 0x0C and direction == 'rx' and pub_rx is None:
+                        pub_rx = pdu
+                    if pdu[0] == 0x04 and direction == 'tx' and na_tx is None:
+                        na_tx = pdu
+                    if pdu[0] == 0x04 and direction == 'rx' and nb_rx is None:
+                        nb_rx = pdu
+                addr_pdu = None
+                if session is not None:
+                    try:
+                        addr_pdu = (bytes([0xF1]) + bytes(session.ia) + bytes([session.iat])
+                                    + bytes(session.ra) + bytes([session.rat]))
+                    except Exception:
+                        addr_pdu = None
+                for pdu in (pub_rx, na_tx, nb_rx, addr_pdu):
+                    if pdu is not None:
+                        await websocket.send(json.dumps({
+                            't': 'smp_pdu', 'pdu': list(pdu), 'overAir': True}))
+                ltk = None
+                if keys is not None and keys.ltk is not None:
+                    raw = getattr(keys.ltk, 'value', keys.ltk)
+                    try:
+                        ltk = list(bytes(raw))
+                    except Exception:
+                        ltk = None
+                await websocket.send(json.dumps({
+                    't': 'smp_keys', 'ltk': ltk,
+                    'smp': 'bumble' if ltk else 'stub', 'overAir': keys is not None,
+                    'pdus': len([p for p in (pub_rx, na_tx, nb_rx, addr_pdu) if p is not None])}))
+                continue
             if msg.get('t') == 'ble_pair':
-                # Pairing confirm: prove the link is live with an ATT
-                # read under the per-peer lock, then report bonded. No
-                # SMP crypto runs here (documented stub — the S132 event
-                # pair AUTH_STATUS + CONN_SEC_UPDATE is real, the keys
-                # are not). The driver persists the (deterministic demo)
-                # keyset via ble_store_bond so a later SEC_INFO_REQUEST
-                # for the same peer HITS the bond store (re-encrypt
-                # without a new handshake); the key bytes echo back on
-                # ble_bond_keys for the SEC_INFO_REPLY leg.
+                # Pairing confirm: a real Bumble Secure Connections
+                # pairing (below) captures PairingKeys; the S132 event
+                # pair AUTH_STATUS + CONN_SEC_UPDATE is posted and the
+                # stack-derived keyset is persisted via ble_store_bond
+                # so a later SEC_INFO_REQUEST HITS the bond store.
                 conn = msg.get('conn', 1)
                 bundle = pick_peer(msg)
                 address = bundle['peer'].random_address

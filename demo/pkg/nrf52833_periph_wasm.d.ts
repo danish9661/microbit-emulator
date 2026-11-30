@@ -252,6 +252,23 @@ export function ble_lesc_dhkey(own_priv_be: Uint8Array, peer_x_le: Uint8Array, p
  */
 export function ble_lesc_public_key(own_priv_be: Uint8Array): Uint8Array;
 
+/**
+ * Read the LTK the guest stack derived through the owner ABI (SVC 0xC2
+ * mode 3 + 0xC3), for the both-sides equality proof against the air peer.
+ */
+export function ble_owner_smp_guest_ltk(): Uint8Array;
+
+/**
+ * Inject one raw SMP PDU for the guest stack to take via SVC 0xC0.
+ */
+export function ble_owner_smp_pdu_inject(pdu: Uint8Array): void;
+
+/**
+ * Drain every raw SMP PDU the guest posted via SVC 0xC1. Each is prefixed
+ * by a one-byte length; empty when the guest posted nothing.
+ */
+export function ble_owner_smp_take_post(): Uint8Array;
+
 export function ble_post_adv_report(peer: Uint8Array, rssi: number, scan_rsp: boolean, data: Uint8Array): void;
 
 /**
@@ -887,6 +904,9 @@ export interface InitOutput {
     readonly ble_fail_pairing: (a: number, b: number) => void;
     readonly ble_lesc_dhkey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly ble_lesc_public_key: (a: number, b: number, c: number) => void;
+    readonly ble_owner_smp_guest_ltk: (a: number) => void;
+    readonly ble_owner_smp_pdu_inject: (a: number, b: number) => void;
+    readonly ble_owner_smp_take_post: (a: number) => void;
     readonly ble_post_adv_report: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly ble_post_auth_key_request: (a: number, b: number) => number;
     readonly ble_post_conn_param_update_request: (a: number) => number;

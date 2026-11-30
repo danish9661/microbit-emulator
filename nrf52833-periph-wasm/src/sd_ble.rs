@@ -272,6 +272,158 @@ pub const SVC_L2CAP_CID_REGISTER: u8 = 0xB0;
 pub const SVC_L2CAP_CID_UNREGISTER: u8 = 0xB1;
 pub const SVC_L2CAP_TX: u8 = 0xB2;
 
+// ---- Owner-only additive SMP ABI: SVC 0xC0..0xC3, OUTSIDE the pinned S132
+// 0x60..0xBF range. The SoftDevice's Security Manager owns the SMP state
+// machine and exposes only semantic reply SVCs (sec params, auth key,
+// P-256 key/DHKey, keyset) — NONE carries an SMP PDU byte array, and an
+// unallocated SVC inside 0x60..0xBF must answer NOT_SUPPORTED
+// (ble_ranges.h). So raw SMP packets cannot be smuggled through the S132
+// face. These four OWNER SVCs are a deliberately separate, additive ABI
+// that lets the GUEST stack take/post raw SMP PDUs and run its own LE
+// Secure Connections key derivation with the engine's smp_crypto tools.
+// The 67 pinned SVC numbers and every S132 behavior are untouched. ----
+pub const SVC_OWNER_SMP_PDU_TAKE: u8 = 0xC0;
+pub const SVC_OWNER_SMP_PDU_POST: u8 = 0xC1;
+pub const SVC_OWNER_SMP_DERIVE: u8 = 0xC2;
+pub const SVC_OWNER_SMP_STORE_LTK: u8 = 0xC3;
+
+// Guest-visible SMP request block for SVC 0xC2 (all offsets byte-wise,
+// guest RAM). mode is a little-endian u32 at +0; the three modes reuse a
+// single fixed-layout struct so firmware needs no ABI versioning:
+//   +0   u32 mode     1 = public key, 2 = DHKey, 3 = f5
+//   +4   u8[32]  priv  private scalar, BIG-endian (math order)
+//   +36  u8[32]  px    mode 2: peer X (LE); mode 3: unused
+//   +68  u8[32]  py    mode 2: peer Y (LE); mode 3: unused
+//   +100 u8[16]  na    initiator nonce (LE)
+//   +116 u8[16]  nb    responder nonce (LE)
+//   +132 u8[7]   a     initiator address(6) || type(1), LE order
+//   +139 u8[7]   b     responder address(6) || type(1), LE order
+//   +146 u8[32]  dhkey mode 3: DHKey input (LE)
+//   +178 u8[64]  out   result: pubkey X||Y / DHKey / MacKey||LTK (LE)
+//   total 242 bytes
+const OWNER_SMP_REQ_LEN: u32 = 242;
+
+thread_local! {
+    /// Raw SMP PDUs injected by the host driver, drained by the guest via
+    /// SVC 0xC0 (one PDU per call, FIFO).
+    static OWNER_SMP_IN: RefCell<std::collections::VecDeque<Vec<u8>>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+    /// Raw SMP PDUs the guest stack posted via SVC 0xC1 for the host/air
+    /// side; the driver drains them with ble_owner_smp_take_post().
+    static OWNER_SMP_OUT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    /// LTK the GUEST stack derived via SVC 0xC2/C3, read back by the host
+    /// with ble_owner_smp_guest_ltk() for the both-sides equality proof.
+    static OWNER_SMP_GUEST_LTK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Host side: inject one raw SMP PDU for the guest stack to take (0xC0).
+pub fn owner_smp_inject(pdu: Vec<u8>) {
+    OWNER_SMP_IN.with(|q| q.borrow_mut().push_back(pdu));
+}
+
+/// Host side: drain every guest-posted raw SMP PDU, each length-prefixed
+/// by one byte (PDUs are <= 255 B on the SMP fixed channel).
+pub fn owner_smp_take_post() -> Vec<u8> {
+    OWNER_SMP_OUT.with(|q| {
+        let mut out = Vec::new();
+        for pdu in q.borrow_mut().drain(..) {
+            out.push(pdu.len().min(255) as u8);
+            out.extend_from_slice(&pdu[..pdu.len().min(255)]);
+        }
+        out
+    })
+}
+
+/// Host side: read the LTK the guest stack derived through the owner ABI.
+pub fn owner_smp_guest_ltk() -> Vec<u8> {
+    OWNER_SMP_GUEST_LTK.with(|s| s.borrow().clone())
+}
+
+/// Owner-only SVC dispatch (0xC0..0xC3). Never reaches `SdBle`, so the
+/// pinned SoftDevice enable gate and S132 ABI are unaffected.
+fn owner_dispatch(mem: &mut dyn Memory, svc: u8, r: &[u32; 13]) -> u32 {
+    match svc {
+        SVC_OWNER_SMP_PDU_TAKE => {
+            let (dst, max) = (r[0], r[1] as usize);
+            if dst != 0 && !is_ram(dst) {
+                return NRF_ERROR_INVALID_ADDR;
+            }
+            if dst == 0 || max == 0 {
+                return 0;
+            }
+            let pdu = OWNER_SMP_IN.with(|q| q.borrow_mut().pop_front());
+            match pdu {
+                Some(bytes) => {
+                    let n = bytes.len().min(max);
+                    for (i, b) in bytes[..n].iter().enumerate() {
+                        mem.write8(dst.wrapping_add(i as u32), *b);
+                    }
+                    n as u32
+                }
+                None => 0,
+            }
+        }
+        SVC_OWNER_SMP_PDU_POST => {
+            let (src, len) = (r[0], r[1] as usize);
+            if !is_ram(src) || len == 0 || len > 255 {
+                return NRF_ERROR_INVALID_ADDR;
+            }
+            let bytes: Vec<u8> = (0..len).map(|i| mem.read8(src.wrapping_add(i as u32))).collect();
+            OWNER_SMP_OUT.with(|q| q.borrow_mut().push(bytes));
+            NRF_SUCCESS
+        }
+        SVC_OWNER_SMP_DERIVE => {
+            fn rd(mem: &mut dyn Memory, p: u32, off: u32, n: usize) -> Vec<u8> {
+                (0..n).map(|i| mem.read8(p.wrapping_add(off + i as u32))).collect()
+            }
+            fn wr(mem: &mut dyn Memory, p: u32, off: u32, bytes: &[u8]) {
+                for (i, b) in bytes.iter().enumerate() {
+                    mem.write8(p.wrapping_add(off + i as u32), *b);
+                }
+            }
+            let p = r[0];
+            if !is_ram(p) || !is_ram(p.wrapping_add(OWNER_SMP_REQ_LEN - 1)) {
+                return NRF_ERROR_INVALID_ADDR;
+            }
+            let mode = (mem.read32(p) & 0xFF) as u8;
+            match mode {
+                1 => match crate::smp_crypto::lesc_public_key(&rd(mem, p, 4, 32)) {
+                    Some(pk) => { wr(mem, p, 178, &pk); NRF_SUCCESS }
+                    None => NRF_ERROR_INVALID_PARAM,
+                },
+                2 => match crate::smp_crypto::lesc_dhkey(
+                    &rd(mem, p, 4, 32), &rd(mem, p, 36, 32), &rd(mem, p, 68, 32),
+                ) {
+                    Some(dh) => { wr(mem, p, 178, &dh); NRF_SUCCESS }
+                    None => NRF_ERROR_INVALID_PARAM,
+                },
+                3 => {
+                    let dh = rd(mem, p, 146, 32);
+                    let na = rd(mem, p, 100, 16);
+                    let nb = rd(mem, p, 116, 16);
+                    let a = rd(mem, p, 132, 7);
+                    let b = rd(mem, p, 139, 7);
+                    let (mk, ltk) = crate::smp_crypto::smp_f5(&dh, &na, &nb, &a, &b);
+                    wr(mem, p, 178, &mk);
+                    wr(mem, p, 194, &ltk);
+                    NRF_SUCCESS
+                }
+                _ => NRF_ERROR_INVALID_PARAM,
+            }
+        }
+        SVC_OWNER_SMP_STORE_LTK => {
+            let (src, len) = (r[0], r[1] as usize);
+            if !is_ram(src) || len == 0 || len > 64 {
+                return NRF_ERROR_INVALID_ADDR;
+            }
+            let bytes: Vec<u8> = (0..len).map(|i| mem.read8(src.wrapping_add(i as u32))).collect();
+            OWNER_SMP_GUEST_LTK.with(|s| *s.borrow_mut() = bytes);
+            NRF_SUCCESS
+        }
+        _ => NRF_ERROR_NOT_SUPPORTED,
+    }
+}
+
 // ---- GAP peer-initiated security event ids (S132 ble_gap.h series;
 // the numeric values follow from BLE_GAP_EVT_BASE 0x10 + enum order:
 // CONNECTED 0x10, DISCONNECTED 0x11, CONN_PARAM_UPDATE 0x12,
@@ -866,6 +1018,9 @@ pub fn reset_for_test() {
         *s = SdBle::fresh();
     });
     TAKE_DATA.with(|t| t.borrow_mut().clear());
+    OWNER_SMP_IN.with(|q| q.borrow_mut().clear());
+    OWNER_SMP_OUT.with(|q| q.borrow_mut().clear());
+    OWNER_SMP_GUEST_LTK.with(|s| s.borrow_mut().clear());
 }
 
 impl SdBle {
@@ -1419,6 +1574,13 @@ pub fn handle_svc(
     svc: u8,
     r: &[u32; 13],
 ) -> Option<u32> {
+    // Owner additive SMP ABI (0xC0..0xC3) is routed BEFORE the pinned
+    // S132 range and never touches SdBle state or the enable gate. S132
+    // behavior (including NOT_SUPPORTED for unallocated 0x60..0xBF SVCs)
+    // is unchanged — these numbers are outside that range by design.
+    if (SVC_OWNER_SMP_PDU_TAKE..=SVC_OWNER_SMP_STORE_LTK).contains(&svc) {
+        return Some(owner_dispatch(mem, svc, r));
+    }
     if !(0x60..=0xBF).contains(&svc) {
         return None;
     }
@@ -5336,6 +5498,117 @@ mod tests {
         clear_air_path_loss_db();
         set_air_distance_m(1);
         set_air_channel(0);
+    }
+
+    /// Owner additive raw-SMP ABI: a guest stack takes the real Bumble
+    /// PublicKey/Random PDUs through SVC 0xC0, derives DHKey + LTK through
+    /// SVC 0xC2, stores the LTK through 0xC3, and posts a PDU through 0xC1;
+    /// the host reads it back with the three ble_owner_smp_* exports. The
+    /// guest-derived LTK must equal the direct smp_crypto reference (the
+    /// same value the air-side stack computes).
+    #[test]
+    fn owner_smp_abi_guest_derives_ltk_from_raw_pdus() {
+        let _lk = lock_boot();
+        reset_for_test();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+
+        // Bumble's SMP debug-mode private scalar (Core Spec Vol 3 H):
+        // the guest acts as the central side with this key; the peer uses
+        // a different random key, whose public point arrives in the PDU.
+        let priv_be: [u8; 32] = [
+            0x3f,0x49,0xf6,0xd4,0xa3,0xc5,0x5f,0x38,0x74,0xc9,0xb3,0xe3,0xd2,0x10,0x3f,0x50,
+            0x4a,0xff,0x60,0x7b,0xeb,0x40,0xb7,0x99,0x58,0x99,0xb8,0xa6,0xcd,0x3c,0x1a,0xbd,
+        ];
+        let peer_priv: [u8; 32] = [0x42u8; 32];
+        let peer_pk = crate::smp_crypto::lesc_public_key(&peer_priv).expect("peer pubkey");
+        let (px, py) = (&peer_pk[..32], &peer_pk[32..]);
+        let na: [u8; 16] = [0x11; 16];
+        let nb: [u8; 16] = [0x22; 16];
+        let a: [u8; 7] = [0xAA, 1, 2, 3, 4, 5, 0];
+        let b: [u8; 7] = [0xBB, 6, 7, 8, 9, 10, 1];
+
+        // The host injects the same raw PDUs the bridge captures: opcode
+        // 0x0C PublicKey + X||Y, 0x04 Random + nonce, 0xF1 address block.
+        let mut pk_pdu = vec![0x0Cu8];
+        pk_pdu.extend_from_slice(px);
+        pk_pdu.extend_from_slice(py);
+        let mut na_pdu = vec![0x04u8];
+        na_pdu.extend_from_slice(&na);
+        let mut nb_pdu = vec![0x04u8];
+        nb_pdu.extend_from_slice(&nb);
+        let mut addr_pdu = vec![0xF1u8];
+        addr_pdu.extend_from_slice(&a);
+        addr_pdu.extend_from_slice(&b);
+        owner_smp_inject(pk_pdu.clone());
+        owner_smp_inject(na_pdu.clone());
+        owner_smp_inject(nb_pdu.clone());
+        owner_smp_inject(addr_pdu.clone());
+
+        // Guest takes each PDU via SVC 0xC0 into its RAM buffer.
+        let pdu_buf = 0x20003000u32;
+        let mut taken = Vec::new();
+        for expected in [&pk_pdu, &na_pdu, &nb_pdu, &addr_pdu] {
+            let r = regs(pdu_buf, 255, 0, 0);
+            let n = handle_svc(&sys, &mut mem, SVC_OWNER_SMP_PDU_TAKE, &r).expect("take claims");
+            assert_eq!(n as usize, expected.len());
+            let got: Vec<u8> = (0..n).map(|i| mem.read8(pdu_buf + i)).collect();
+            assert_eq!(got, *expected);
+            taken.push(got);
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_OWNER_SMP_PDU_TAKE, &regs(pdu_buf, 255, 0, 0)),
+            Some(0), "empty queue drains zero"
+        );
+
+        // Guest builds the 242-byte request block: mode 2 (DHKey), the
+        // debug private scalar and the peer public point from the PDU.
+        let req = 0x20004000u32;
+        mem.write8(req, 2);
+        for (i, v) in priv_be.iter().enumerate() { mem.write8(req + 4 + i as u32, *v); }
+        for (i, v) in taken[0][1..33].iter().enumerate() { mem.write8(req + 36 + i as u32, *v); }
+        for (i, v) in taken[0][33..65].iter().enumerate() { mem.write8(req + 68 + i as u32, *v); }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_OWNER_SMP_DERIVE, &regs(req, 0, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        let dh: Vec<u8> = (0..32).map(|i| mem.read8(req + 178 + i as u32)).collect();
+        let reference_dh = crate::smp_crypto::lesc_dhkey(&priv_be, px, py).expect("reference dh");
+        assert_eq!(dh, reference_dh.to_vec(), "guest SVC DHKey == crypto reference");
+
+        // Mode 3 (f5): same DHKey + both random nonces + both addresses.
+        for (i, v) in dh.iter().enumerate() { mem.write8(req + 146 + i as u32, *v); }
+        for (i, v) in taken[1][1..17].iter().enumerate() { mem.write8(req + 100 + i as u32, *v); }
+        for (i, v) in taken[2][1..17].iter().enumerate() { mem.write8(req + 116 + i as u32, *v); }
+        for (i, v) in taken[3][1..8].iter().enumerate() { mem.write8(req + 132 + i as u32, *v); }
+        for (i, v) in taken[3][8..15].iter().enumerate() { mem.write8(req + 139 + i as u32, *v); }
+        mem.write8(req, 3);
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_OWNER_SMP_DERIVE, &regs(req, 0, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        let ltk: Vec<u8> = (0..16).map(|i| mem.read8(req + 194 + i as u32)).collect();
+        let (_, reference_ltk) = crate::smp_crypto::smp_f5(&reference_dh, &na, &nb, &a, &b);
+        assert_eq!(ltk, reference_ltk.to_vec(), "guest SVC LTK == air-side f5");
+
+        // Guest stores the LTK and posts a raw PDU; the host reads both.
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_OWNER_SMP_STORE_LTK, &regs(req + 194, 16, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(owner_smp_guest_ltk(), ltk);
+        let out = 0x20005000u32;
+        for (i, v) in [0x0Du8, 0xAA, 0xBB].iter().enumerate() { mem.write8(out + i as u32, *v); }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_OWNER_SMP_PDU_POST, &regs(out, 3, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(owner_smp_take_post(), vec![3u8, 0x0D, 0xAA, 0xBB]);
+
+        // Reset clears every owner-ABI queue and the guest LTK.
+        reset_for_test();
+        assert!(owner_smp_guest_ltk().is_empty());
+        assert!(owner_smp_take_post().is_empty());
     }
 
 }

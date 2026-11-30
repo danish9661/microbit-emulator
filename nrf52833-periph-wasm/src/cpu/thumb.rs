@@ -1502,7 +1502,10 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, op: u16, pc
         return fault(cpu, pc, op, 0, 2);
     }
     // SVC: SoftDevice BLE face first (0x60..=0xBF, claimed SVCs write
-    // r0 + skip past the svc, zero-cost when idle: one range compare),
+    // r0 + skip past the svc, zero-cost when idle: one range compare).
+    // The OWNER additive raw-SMP ABI (0xC0..=0xC3) is dispatched by the
+    // same handler — outside the pinned S132 range so no SVC number is
+    // repurposed; sd_ble::handle_svc routes it before the S132 table.
     // then the SoC event transport (SVC 82 flash events, model queue;
     // empty falls through), then the synchronous exception path. With
     // delivery on, raise through the priority gate (an SVC that cannot
@@ -1514,7 +1517,7 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, op: u16, pc
             return fault(cpu, pc, op, 0, 2);
         }
         let svc = (o & 0xFF) as u8;
-        if (0x60..=0xBF).contains(&svc) {
+        if (0x60..=0xBF).contains(&svc) || (0xC0..=0xC3).contains(&svc) {
             let mut r = [0u32; 13];
             r.copy_from_slice(&cpu.regs.r[0..13]);
             if let Some(r0) = crate::sd_ble::handle_svc(sys, mem, svc, &r) {
