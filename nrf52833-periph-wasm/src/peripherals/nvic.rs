@@ -189,8 +189,15 @@ impl Nvic {
             // always holds, so saturating only removes the panic class: a
             // stale read then means "no time passed" and skips the fire.
             let delta = n.saturating_sub(self.last_systick_trigger);
-            if delta > systick_period as u64 {
-                self.last_systick_trigger = n;
+            let period = systick_period as u64;
+            if period > 0 && delta >= period {
+                // Remainder-preserving advance (pace gate): the old
+                // `last = n` discarded delta-period on every fire, so
+                // with host slices of ~20k instructions a 64k period
+                // fired every 80k (25% slow scheduler). Advance by whole
+                // periods only; the sub-period remainder stays credited.
+                let fires = delta / period;
+                self.last_systick_trigger += fires * period;
                 self.set_intr_pending(irq::SYSTICK);
             }
         }

@@ -33,24 +33,27 @@ impl SysTick {
             return;
         }
         // Down-count; each pass through 0 latches COUNTFLAG and reloads.
-        let mut down = self.cvr as u64;
-        let mut left = elapsed;
-        while left > 0 {
-            if down == 0 {
-                down = self.rvr as u64;
-                self.countflag = true;
-            }
-            let step = down.min(left);
-            down -= step;
-            left -= step;
-            if down == 0 && left > 0 {
-                // exact hit on 0 with time left: wrap now so COUNTFLAG is
-                // visible even when elapsed lands exactly on the boundary.
-                self.countflag = true;
-                down = self.rvr as u64;
-            }
+        // O(1) form of the original step loop (pace gate: a coarse host
+        // tick over a small RVR would otherwise loop per-wrap for
+        // billions of iterations). Semantics preserved exactly: the
+        // first cycle has length `q` (current CVR, or RVR after the
+        // free reload from 0, which itself latches COUNTFLAG), later
+        // cycles have length RVR, reaching 0 exactly at a cycle end
+        // leaves CVR=0 without the reload flag.
+        let rvr = self.rvr as u64;
+        let mut q = self.cvr as u64;
+        if q == 0 {
+            self.countflag = true;
+            q = rvr;
         }
-        self.cvr = down as u32;
+        if elapsed <= q {
+            self.cvr = (q - elapsed) as u32;
+            return;
+        }
+        self.countflag = true;
+        let rest = elapsed - q; // consumed past the first zero crossing
+        let rem = rest % rvr;
+        self.cvr = if rem == 0 { 0 } else { (rvr - rem) as u32 };
     }
 }
 
@@ -120,6 +123,35 @@ mod tests {
         s.read(&sys, 0x08);
         assert_ne!(s.read(&sys, 0x00) & (1 << 16), 0, "COUNTFLAG latched");
         assert_eq!(s.read(&sys, 0x00) & (1 << 16), 0, "COUNTFLAG clears on read");
+    }
+    #[test]
+    fn advance_matches_step_loop_boundaries() {
+        // Pace gate regression: the O(1) advance must reproduce the
+        // step-loop semantics at every boundary (exact-zero landings do
+        // not latch, one tick past does, CVR=0 free-reloads).
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let case = |rvr: u32, cvr: u32, elapsed: u64, want_cvr: u32, want_flag: bool| {
+            let mut boxed = SysTick::new("SysTick").unwrap();
+            let s = boxed.as_any_mut().downcast_mut::<SysTick>().unwrap();
+            s.rvr = rvr; s.cvr = cvr; s.csr = 1;
+            s.last_tick = instruction_count();
+            crate::system::INSTRUCTION_COUNT.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+            let _ = s.read(&sys, 0x08);
+            assert_eq!(s.cvr, want_cvr, "rvr={rvr} cvr={cvr} elapsed={elapsed}");
+            assert_eq!(s.countflag, want_flag, "flag rvr={rvr} cvr={cvr} elapsed={elapsed}");
+        };
+        case(3, 3, 3, 0, false);
+        case(3, 3, 4, 2, true);
+        case(3, 3, 6, 0, true);
+        case(3, 3, 7, 2, true);
+        case(3, 1, 1, 0, false);
+        case(3, 1, 2, 2, true);
+        case(3, 0, 1, 2, true);
+        case(3, 0, 3, 0, true);
+        case(3, 0, 6, 0, true);
+        case(1000, 1000, 100_000, 0, true);
+        case(1000, 1000, 100_001, 999, true);
     }
     #[test]
     fn disabled_counter_holds() {

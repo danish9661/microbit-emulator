@@ -27,6 +27,11 @@ pub struct TimerNrf {
     intenset: u32,
     shorts: u32,
     last_tick: u64,
+    /// Sub-step remainder in core ticks (< divider). The old advance
+    /// truncated `elapsed >> shift` and updated last_tick first, so the
+    /// remainder was discarded on EVERY call (pace drift that grew with
+    /// host slice count). Carried here so the long-term rate is exact.
+    frac: u64,
 }
 
 impl TimerNrf {
@@ -42,7 +47,7 @@ impl TimerNrf {
         Some(Box::new(Self {
             irq, running: false, counter: 0, cc: [0; 6],
             ev_compare: [false; 6], prescaler: 0, bitmode: 3, mode: 0,
-            intenset: 0, shorts: 0, last_tick: instruction_count(),
+            intenset: 0, shorts: 0, last_tick: instruction_count(), frac: 0,
         }))
     }
     fn mask(&self) -> u32 {
@@ -70,12 +75,34 @@ impl TimerNrf {
         self.last_tick = now;
         // Counter mode: time does not advance the count (TASKS_COUNT owns it).
         if !self.running || elapsed == 0 || self.mode == 1 { return; }
-        // 16 MHz timer from 64 MHz core: 4 core ticks per timer tick at prescaler 0.
-        let step = elapsed >> (self.prescaler.min(9) as u64 + 2);
-        if step == 0 { return; }
-        let mask = self.mask();
-        for _ in 0..step.min(1_000_000) {
-            self.counter = self.counter.wrapping_add(1) & mask;
+        // 16 MHz timer from 64 MHz core: 4 core ticks per timer tick at
+        // prescaler 0. Remainder carries in `frac` (see field doc).
+        let shift = self.prescaler.min(9) as u64 + 2;
+        let total = self.frac + elapsed;
+        let mut remaining = total >> shift;
+        self.frac = total & ((1u64 << shift) - 1);
+        if remaining == 0 { return; }
+        let mask = self.mask() as u64;
+        let m = mask + 1; // counts per wrap (2^32 fits u64)
+        // Segment advance (pace gate): the old per-tick loop capped at
+        // 1M steps/call and dropped the excess on coarse host ticks.
+        // Jump to the next COMPARE match segment-by-segment; identical
+        // event/SHORTS semantics via check_compare at each match.
+        while remaining > 0 {
+            let counter = self.counter as u64;
+            let mut dmin = m;
+            for i in 0..6 {
+                let c = (self.cc[i] as u64) & mask;
+                let mut d = (c + m - counter) % m;
+                if d == 0 { d = m; } // counter increments before compare
+                if d < dmin { dmin = d; }
+            }
+            if remaining < dmin {
+                self.counter = ((counter + remaining) & mask) as u32;
+                break;
+            }
+            self.counter = ((counter + dmin) & mask) as u32;
+            remaining -= dmin;
             self.check_compare(sys);
             if !self.running { break; } // STOP shortcut halted mid-pump
         }
@@ -100,7 +127,7 @@ impl Peripheral for TimerNrf {
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
         self.advance(sys);
         match offset {
-            0x000 => { self.running = true; self.last_tick = instruction_count(); } // START
+            0x000 => { self.running = true; self.last_tick = instruction_count(); self.frac = 0; } // START
             0x004 | 0x010 => self.running = false, // STOP (+deprecated SHUTDOWN)
             0x008 => {
                 // TASKS_COUNT: counter-mode increment (one count per task).
@@ -164,6 +191,37 @@ mod tests {
         crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
         t.write(&sys, 0x04C, 1);
         assert!(t.read(&sys, 0x54C) > c3, "counter advances between captures");
+    }
+    #[test]
+    fn prescaler_remainder_carries_and_coarse_advance_no_loss() {
+        // Pace gate: prescaler 0 divides by 4. Two advances of 6 then 2
+        // core ticks must total 2 timer steps (the old code dropped the
+        // 2-tick remainder of the first call and stayed at 1), and one
+        // coarse advance past the old 1M-step cap must lose nothing.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut t = TimerNrf::new("TIMER0").unwrap();
+        t.write(&sys, 0x510, 0);
+        t.write(&sys, 0x508, 3);
+        t.write(&sys, 0x540, 0xFFFF_FFFF); // CC0 far away (masked compare)
+        t.write(&sys, 0x544, 0xFFFF_FFFE);
+        t.write(&sys, 0x548, 0xFFFF_FFFD);
+        t.write(&sys, 0x54C, 0xFFFF_FFFC);
+        t.write(&sys, 0x550, 0xFFFF_FFFB);
+        t.write(&sys, 0x554, 0xFFFF_FFFA);
+        t.write(&sys, 0x000, 1); // START
+        crate::system::INSTRUCTION_COUNT.fetch_add(6, std::sync::atomic::Ordering::Relaxed);
+        t.write(&sys, 0x040, 1); // CAPTURE[0]
+        assert_eq!(t.read(&sys, 0x540) & 0xFFFF_FFFF, 1, "6 core ticks == 1 timer step");
+        crate::system::INSTRUCTION_COUNT.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        t.write(&sys, 0x040, 1);
+        assert_eq!(t.read(&sys, 0x540), 2, "remainder carried: +2 core ticks == +1 step");
+        // Coarse: 8M core ticks == 2M timer steps in ONE advance (old cap
+        // silently stopped at 1M). Counter had 2, CCs are near 2^32 so no
+        // compare segment intervenes.
+        crate::system::INSTRUCTION_COUNT.fetch_add(8_000_000, std::sync::atomic::Ordering::Relaxed);
+        t.write(&sys, 0x040, 1);
+        assert_eq!(t.read(&sys, 0x540), 2_000_002, "coarse advance loses nothing");
     }
     #[test]
     fn count_task_counter_mode_and_stop_short() {

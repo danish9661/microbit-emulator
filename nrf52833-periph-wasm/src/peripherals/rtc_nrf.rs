@@ -46,31 +46,59 @@ impl RtcNrf {
         let elapsed = now.wrapping_sub(self.last_tick);
         self.last_tick = now;
         if !self.running || elapsed == 0 { return; }
-        // 64MHz/32768 = 1953 core ticks per LF tick at prescaler 0.
-        let div = 1953u64 * (self.prescaler as u64 + 1);
-        let total = self.frac + elapsed as u64;
-        let steps = total / div;
-        self.frac = total % div;
-        for _ in 0..steps.min(100_000) {
-            self.counter = (self.counter + 1) & 0xFF_FFFF;
-            if self.counter == 0 {
+        // Exact LF rate: 64 MHz / 32768 Hz = 15625/8 = 1953.125 core ticks
+        // per LF tick (pace gate: the old integer 1953 ran the RTC
+        // 0.0064% fast forever). Accumulate in 1/8-core-tick units:
+        // acc8 = frac + elapsed*8, one counter step per 15625*(presc+1).
+        let denom = 15625u64 * (self.prescaler as u64 + 1);
+        let total = self.frac.wrapping_add(elapsed.wrapping_mul(8));
+        let mut remaining = total / denom;
+        self.frac = total % denom;
+        if remaining == 0 { return; }
+        self.ev_tick = true;
+        // Segment advance (pace gate): the old per-tick loop capped at
+        // 100k LF steps per call and silently DROPPED the excess when a
+        // host ticked coarsely (e.g. one tick_n for a multi-second
+        // sleep), so the counter fell permanently behind virtual time.
+        // Jump segment-to-segment (next COMPARE match / counter wrap)
+        // instead: O(matches) for any elapsed, nothing dropped.
+        const M: u64 = 1 << 24;
+        while remaining > 0 {
+            let counter = self.counter as u64;
+            let mut dmin = M;
+            let mut dists = [M; 4];
+            for i in 0..4 {
+                let c = (self.cc[i] & 0xFF_FFFF) as u64;
+                let mut d = (c + M - counter) % M;
+                if d == 0 { d = M; } // counter increments before compare
+                dists[i] = d;
+                if d < dmin { dmin = d; }
+            }
+            let dwrap = M - counter; // steps until counter wraps to 0
+            let dseg = dmin.min(dwrap).min(remaining);
+            self.counter = ((counter + dseg) & 0xFF_FFFF) as u32;
+            remaining -= dseg;
+            if dseg == dmin {
+                // landed exactly on a compare value (segment not cut short
+                // by the remaining count or by a counter wrap)
+                for i in 0..4 {
+                    if dists[i] == dseg {
+                        self.ev_compare[i] = true;
+                        if self.intenset & (1 << (16 + i)) != 0 {
+                            sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
+                        }
+                    }
+                }
+            }
+            if self.counter == 0 && dseg == dwrap {
                 self.ev_ovrflw = true;
                 if self.intenset & (1 << 1) != 0 {
                     sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
                 }
             }
-            self.ev_tick = true;
-            for i in 0..4 {
-                if self.counter == (self.cc[i] & 0xFF_FFFF) {
-                    self.ev_compare[i] = true;
-                    if self.intenset & (1 << (16 + i)) != 0 {
-                        sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
-                    }
-                }
-            }
-            if self.ev_tick && self.intenset & 1 != 0 {
-                sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
-            }
+        }
+        if self.intenset & 1 != 0 {
+            sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
         }
     }
 }
@@ -166,11 +194,46 @@ mod tests {
         r2.counter = 0xFF_FFFF;
         r2.running = true;
         r2.last_tick = crate::system::instruction_count();
-        crate::system::INSTRUCTION_COUNT.fetch_add(1953, std::sync::atomic::Ordering::Relaxed);
+        // Exact LF boundary: 8 LF ticks = 15625 core ticks, so 1954 core
+        // ticks is the first whole-LF step from a zero fraction.
+        crate::system::INSTRUCTION_COUNT.fetch_add(1954, std::sync::atomic::Ordering::Relaxed);
         r2.tick(&sys2);
         assert_eq!(r2.read(&sys2, 0x504), 0, "counter wrapped");
         assert_eq!(r2.read(&sys2, 0x104), 1, "OVRFLW event");
         assert!(sys2.p.nvic.borrow().has_pending(), "OVRFLW IRQ 17 pends");
+    }
+    #[test]
+    fn exact_lf_rate_and_coarse_advance_no_loss() {
+        // Pace gate: 1 s of core time at prescaler 0 is EXACTLY 32768 LF
+        // ticks (64e6/32768), not 64e6/1953=32770 (old integer divisor);
+        // and a single coarse advance past the old 100k-step cap (4 s =
+        // 131072 LF ticks in one call) must lose nothing.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut r = RtcNrf::new("RTC0").unwrap();
+        r.write(&sys, 0x508, 0);
+        r.write(&sys, 0x000, 1);
+        crate::system::INSTRUCTION_COUNT.fetch_add(64_000_000, std::sync::atomic::Ordering::Relaxed);
+        r.tick(&sys);
+        assert_eq!(r.read(&sys, 0x504), 32768, "1s == exactly 32768 LF ticks");
+        // Fraction carry across calls: 1953 core ticks is 0.999936 LF —
+        // no step yet; the next single core tick completes the LF tick.
+        let mut r2 = RtcNrf::new("RTC0").unwrap();
+        r2.write(&sys, 0x508, 0);
+        r2.write(&sys, 0x000, 1);
+        crate::system::INSTRUCTION_COUNT.fetch_add(1953, std::sync::atomic::Ordering::Relaxed);
+        r2.tick(&sys);
+        assert_eq!(r2.read(&sys, 0x504), 0, "1953 core ticks < 1 LF tick");
+        crate::system::INSTRUCTION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        r2.tick(&sys);
+        assert_eq!(r2.read(&sys, 0x504), 1, "carry completes the LF tick");
+        // Coarse single advance: 4 s in one call (old cap dropped 31072).
+        let mut r3 = RtcNrf::new("RTC0").unwrap();
+        r3.write(&sys, 0x508, 0);
+        r3.write(&sys, 0x000, 1);
+        crate::system::INSTRUCTION_COUNT.fetch_add(4 * 64_000_000, std::sync::atomic::Ordering::Relaxed);
+        r3.tick(&sys);
+        assert_eq!(r3.read(&sys, 0x504), 131072, "4s coarse advance loses nothing");
     }
     #[test]
     fn trigovrflw_and_evten_routing() {
