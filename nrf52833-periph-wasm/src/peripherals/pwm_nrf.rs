@@ -18,12 +18,17 @@ use super::Peripheral;
 /// Waveform playback runs at the task quantum (no waveform RAM handle in
 /// the model): SEQSTART[n] latches SEQSTARTED+SEQEND+PWMPERIODEND and,
 /// with LOOP.CNT == 0 (play once), LOOPSDONE; nonzero LOOP.CNT counts
-/// sequence pairs down across SEQSTART1 completions. SHORTS consume in
-/// order: SEQENDn_STOP halts with STOPPED, LOOPSDONE_SEQSTARTn chains
-/// the next sequence, LOOPSDONE_STOP halts with STOPPED. NEXTSTEP on the
-/// active sequence latches another SEQEND+PWMPERIODEND (one more period
+/// repetitions down (SEQ0-only counting when SEQ1.CNT==0, pair counting
+/// across SEQSTART1 completions otherwise). SHORTS consume in order:
+/// SEQENDn_STOP halts with STOPPED, LOOPSDONE_SEQSTARTn chains the next
+/// sequence, LOOPSDONE_STOP halts with STOPPED. NEXTSTEP on the active
+/// sequence latches another SEQEND+PWMPERIODEND (one more period
 /// stepped); on idle it is a no-op. SEQ/PSEL registers store for
-/// readback (the waveform bytes stay driver-side, like every DMA pump).
+/// readback (the waveform bytes stay driver-side, like every DMA pump;
+/// duty readback is the host-fed observe_seq_word path). A timed-cadence
+/// variant was tried and reverted (faulted the CODAL speaker ISR) —
+/// streaming drivers that wait for cadence (audio.play(wait=True)) are
+/// a documented XFAIL, not a silent hang of the whole guest.
 pub struct PwmNrf {
     irq: i32,
     enabled: bool,
@@ -116,22 +121,42 @@ impl PwmNrf {
         }
         self.chaining = false;
     }
-    /// Start sequence n: SEQSTARTED + immediate completion (the waveform
-    /// plays at the task quantum — no waveform RAM handle in the model).
-    /// LOOP.CNT loads on SEQSTART0 and counts sequence pairs down across
-    /// SEQSTART1 completions; LOOPSDONE latches when the pairs are
-    /// exhausted (CNT == 0: SEQSTART0 alone is the whole playback).
+    /// Start sequence n: latch SEQSTARTED + immediate completion (the
+    /// waveform plays at the task quantum — no waveform RAM handle in
+    /// the model; a timed-cadence variant was tried for streaming
+    /// drivers and reverted: it faulted the CODAL speaker ISR stack,
+    /// see STATUS/audit evidence). LOOP.CNT==0 latches LOOPSDONE at
+    /// completion (play-once). SEQ0-only looping (SEQ1.CNT==0,
+    /// LOOP.CNT>0) counts each completion toward LOOPSDONE — drivers
+    /// waiting on LOOPSDONE (audio.play(wait=True)) still need cadence
+    /// to finish streaming playback, documented XFAIL; pair mode
+    /// (SEQ1.CNT>0) loads the count on SEQ0 and counts SEQ1 down.
     fn seqstart(&mut self, sys: &System, n: usize) {
         self.active_seq = Some(n);
         self.ev_seqstarted[n] = true;
         self.fire(sys, 1 << (2 + n));
         self.seq_end(sys, n);
+        if self.shorts & (1 << n) != 0 {
+            return; // SEQENDn_STOP halted with STOPPED (seq_end set it)
+        }
         if n == 0 {
-            self.loop_remaining = self.loopcnt;
-            if self.loopcnt == 0 {
-                self.ev_loopsdone = true;
-                self.fire(sys, 1 << 7);
-                self.loopsdone_shorts(sys);
+            if self.seq_cnt[1] == 0 && self.loopcnt > 0 {
+                if self.loop_remaining == 0 {
+                    self.loop_remaining = self.loopcnt;
+                }
+                self.loop_remaining -= 1;
+                if self.loop_remaining == 0 {
+                    self.ev_loopsdone = true;
+                    self.fire(sys, 1 << 7);
+                    self.loopsdone_shorts(sys);
+                }
+            } else {
+                self.loop_remaining = self.loopcnt;
+                if self.loopcnt == 0 {
+                    self.ev_loopsdone = true;
+                    self.fire(sys, 1 << 7);
+                    self.loopsdone_shorts(sys);
+                }
             }
         } else {
             if self.loop_remaining > 0 {
@@ -144,6 +169,9 @@ impl PwmNrf {
             }
         }
     }
+    /// No timed pump: playback completes at the task quantum in this
+    /// model (see seqstart doc). Kept as the tick/read/write hook.
+    fn advance(&mut self, _sys: &System) {}
 }
 
 /// Instance number (0-3) to slot base address. Unknown instances route to
@@ -229,7 +257,8 @@ pub fn observe_seq_word(sys: &System, instance: u8, compare: u32) {
 
 impl Peripheral for PwmNrf {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, _sys: &System, offset: u32) -> u32 {
+    fn read(&mut self, sys: &System, offset: u32) -> u32 {
+        self.advance(sys);
         match offset {
             0x104 => self.ev_stopped as u32,
             0x108 | 0x10C => self.ev_seqstarted[((offset - 0x108) >> 2) as usize] as u32,
@@ -256,6 +285,7 @@ impl Peripheral for PwmNrf {
         }
     }
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
+        self.advance(sys);
         match offset {
             0x004 => {
                 self.active_seq = None;
@@ -269,7 +299,8 @@ impl Peripheral for PwmNrf {
             0x010 => {
                 // TASKS_NEXTSTEP: one more period on the active sequence;
                 // no-op on idle (silicon steps the sequencer, which only
-                // exists while a sequence runs).
+                // exists while a sequence runs). The running sequence
+                // continues: its completion reschedules one period out.
                 if let Some(n) = self.active_seq {
                     self.seq_end(sys, n);
                 }
@@ -299,6 +330,7 @@ impl Peripheral for PwmNrf {
             _ => {}
         }
     }
+    fn tick(&mut self, sys: &System) { self.advance(sys); }
 }
 
 #[cfg(test)]
@@ -342,7 +374,9 @@ mod tests {
     fn nextstep_loop_shorts_config_seq_psel() {
         // NEXTSTEP steps the active sequence; LOOP.CNT counts SEQSTART1
         // pairs; SEQEND0_STOP / LOOPSDONE_STOP halt; config + SEQ + PSEL
-        // store; INTEN absolute obeys the SVD mask.
+        // store; INTEN absolute obeys the SVD mask. BOOT_LOCK: timed
+        // completions read the shared INSTRUCTION_COUNT.
+        let _g = crate::system::lock_boot();
         let sys = test_dummy_system();
         sys.p.write(&sys, 0xE000E104, 4, 1 << (33 - 32)); // NVIC ISER1: PWM1
         sys.p.write(&sys, 0x40021304, 4, 0xFE); // INTEN all
@@ -374,7 +408,10 @@ mod tests {
         sys.p.write(&sys, 0x40021110, 4, 0);
         sys.p.write(&sys, 0x40021010, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021110, 4), 1, "NEXTSTEP ends a period");
-        // LOOP.CNT=2: SEQSTART0 loads, two SEQSTART1 completions to drain.
+        // LOOP.CNT=2 with SEQ1 in use: SEQSTART0 loads, two SEQSTART1
+        // completions to drain (pair counting requires SEQ1.CNT>0; the
+        // SEQ0-only counting path is covered by seq0_only_loop_counts).
+        sys.p.write(&sys, 0x40021534, 4, 4); // SEQ1.CNT
         sys.p.write(&sys, 0x40021514, 4, 2); // LOOP.CNT
         sys.p.write(&sys, 0x4002111C, 4, 0);
         sys.p.write(&sys, 0x40021008, 4, 1); // SEQSTART0
@@ -392,6 +429,24 @@ mod tests {
         // 2nd run: fresh defaults.
         let p2 = PwmNrf::new("PWM0").unwrap();
         drop(p2);
+    }
+    #[test]
+    fn seq0_only_loop_counts() {
+        // CODAL speaker / nrfx simple playback: SEQ0 looping with
+        // LOOP.CNT=3 and SEQ1 unused must latch LOOPSDONE on the third
+        // SEQSTART0 (regression: SEQ0-only completions never counted,
+        // so LOOPSDONE never fired for those drivers).
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0x4001C500, 4, 1); // PWM0 ENABLE
+        sys.p.write(&sys, 0x4001C524, 4, 4); // SEQ0.CNT
+        sys.p.write(&sys, 0x4001C534, 4, 0); // SEQ1.CNT=0 (unused)
+        sys.p.write(&sys, 0x4001C514, 4, 3); // LOOP.CNT=3
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #1
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "1/3 reps: no LOOPSDONE yet");
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #2
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "2/3 reps: no LOOPSDONE yet");
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #3
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "3/3 reps: LOOPSDONE latched");
     }
     #[test]
     fn freq_hz_from_config_registers() {
