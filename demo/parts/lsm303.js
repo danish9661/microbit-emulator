@@ -91,6 +91,8 @@ export class LSM303 {
   }
 
   // Sample bytes for (addr, startReg, len), MSB-masked auto-increment.
+  // Serving accel OUT data consumes the DRDY assertion (silicon clears
+  // DRDY on data read; see drdyConsume).
   // KL27 traffic is owned by the kl27.js protocol engines (Kl27Uipm /
   // Kl27Flash): UIPM answers valid protocol frames per the CODAL wire
   // contract (READ_RSP/WRITE_RSP/ERR_UNKNOWN, never a bare empty frame —
@@ -101,6 +103,7 @@ export class LSM303 {
   // addr+len headers) flow through poll()'s take/complete path below.
   sample(addr, reg, len) {
     addr = normAddr(addr);
+    if (addr === ACCEL && reg >= 0x28 && reg <= 0x2D) this.drdyConsume();
     if (addr === 0x70) {
       const r = this.kl27.byteResponse([0x10, reg & 0xFF]);
       while (r.length < len) r.push(0);
@@ -152,18 +155,33 @@ export class LSM303 {
     return out;
   }
 
+  // DRDY (P0.25, active-lo) is per-sample like silicon: asserted when a
+  // fresh sample is ready, cleared when the guest reads the OUT data
+  // registers (sample() below), re-asserted after the ODR period parsed
+  // from CTRL_REG1_A (code 4 = 50 Hz default-ish 20 ms). The previous
+  // 60ms-low/200ms-cycle window let the guest re-read one sample ~1000x
+  // per window, which starved CODAL's gesture timers (shake zero-crossing
+  // decay fires per update() call — crossings spaced one window apart
+  // decayed before they could accumulate to the shake threshold).
+  drdyUpdate() {
+    const now = Date.now();
+    if (this.nextSampleAt === undefined || this.nextSampleAt === null) this.nextSampleAt = now;
+    if (!this.drdyReady && now >= this.nextSampleAt) this.drdyReady = true;
+    if (typeof this.wasm.gpio_set_input === 'function') {
+      this.wasm.gpio_set_input(0, 25, !this.drdyReady);
+    }
+  }
+  drdyConsume() {
+    if (!this.drdyReady) return;
+    this.drdyReady = false;
+    const odr = ((this.regs[ACCEL * 256 + 0x20] ?? 0x40) >> 4) & 0xF;
+    const periodMs = [0, 1000, 100, 40, 20, 10, 5, 2.5, 1][odr] ?? 20;
+    this.nextSampleAt = Date.now() + (periodMs || 20);
+  }
+
   poll(cpu) {
     const w = this.wasm, P = this.peripheral;
-    // DRDY (P0.25 = MICROBIT_PIN_SENSOR_DATA_READY, irq1, active-lo):
-    // PULSE, never permanent low. irq1 is shared with the KL27 USB
-    // interface chip: MicroBitPowerManager::idleCallback treats a
-    // sustained low (>30 consecutive idle ticks) as a USB event and
-    // hammers I2C 0x70/0x72 (which NACKs here — no KL27), while the
-    // LSM303 requestUpdate awaitSample spin only needs a brief active
-    // window to latch its first sample. 60ms low / 140ms high: the
-    // tight sensor spin exits within ~2 frames of a low window, and
-    // the USB threshold (30 ticks) can never fill.
-    if (typeof w.gpio_set_input === 'function') w.gpio_set_input(0, 25, (Date.now() % 200) < 60 ? false : true);
+    this.drdyUpdate();
     // --- EASYDMA path (nrfx drivers): staged transfers with addresses ---
     // KL27 frames route to the protocol engines: the UIPM request write
     // is recorded (e8777 NOP-safe) and its RX answered from the SAME
