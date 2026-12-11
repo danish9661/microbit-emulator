@@ -58,11 +58,13 @@
     "test:mc-matrix": "node parts/ble_lang/run_mc_matrix.mjs",
     "test:ts-example": "node --experimental-strip-types parts/ble_lang/gpio_ts_example.mts",
     "test:live": "node parts/ble_live_e2e.mjs",
-    "test:wasm": "npm run test:handshake && npm run test:parts && npm run test:mpy && npm run test:js && npm run test:py && npm run test:ts && npm run test:repl && npm run test:mpy-radio && npm run test:js-example && npm run test:ts-example && npm run test:arrow-js && npm run test:arrow-ts && npm run test:mc-matrix",
+    "test:wasm": "npm run test:handshake && npm run test:parts && npm run test:mpy && npm run test:js && npm run test:py && npm run test:ts && npm run test:repl && npm run test:mpy-radio && npm run test:js-example && npm run test:ts-example && npm run test:arrow-js && npm run test:arrow-ts && npm run test:mc-matrix && npm run test:audit",
     "build:wasm": "wasm-pack build ../nrf52833-periph-wasm --target web --out-dir ../demo/pkg && rm -f pkg/.gitignore",
     "build:handshake": "wasm-pack build ../nrf52833-periph-wasm --target web --out-dir ../demo/parts/pkg-test-handshake && rm -f parts/pkg-test-handshake/.gitignore",
     "serve": "python3 -m http.server 8080",
-    "bridge": "python3 ../tools/ble_air_bridge.py"
+    "bridge": "python3 ../tools/ble_air_bridge.py",
+    "test:audit": "node parts/ble_lang/run_mpy_audit.mjs",
+    "test:pace": "node parts/ble_lang/run_pace.mjs"
   },
   "license": "MIT",
   "main": "./emulator.js",
