@@ -134,7 +134,14 @@ export class LSM303 {
       else if (addr === ACCEL && r === 0x27) out.push(0x0F); // ZYXDA+...
       else if (addr === MAG && (r === 0x27 || r === 0x67)) out.push(0x08);
       else if (addr === ACCEL && r >= 0x28 && r <= 0x2D) {
-        const vals = [a.x, a.y, a.z].flatMap(le16);
+        // setAccel/liveAccel values are milli-g (guest units), but the
+        // LSM303AGR register holds raw counts: CODAL's conversion is
+        // empirical raw/16 mg (a clamped 32767 reads back exactly
+        // 2048 mg in stock MicroPython), so 1000 mg must read back as
+        // 16000 counts. Returning mg as counts made the guest see
+        // ~61 mg on Z of a flat board (spurious freefall) — pace/audit
+        // gate fix, proven against stock MicroPython get_x/y/z.
+        const vals = [a.x, a.y, a.z].map((v) => Math.round(v / 0.0625)).flatMap(le16);
         out.push(vals[(r - 0x28) % 6] ?? 0);
       } else if (addr === MAG && r >= 0x68 && r <= 0x6D) {
         const vals = [this.mag.x, this.mag.y, this.mag.z].flatMap(le16);
