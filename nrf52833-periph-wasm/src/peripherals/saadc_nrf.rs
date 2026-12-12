@@ -38,6 +38,17 @@ pub struct Saadc {
     /// re-STARTing the next scan closed the not-busy window entirely
     /// and the disable spin deadlocked (pin-switch hang).
     busy: bool,
+    /// Earliest INSTRUCTION_COUNT at which STATUS reads busy for the
+    /// current staged conversion: SAMPLE + one silicon sample window
+    /// (TACQ+TCCONV = SAMPLE_COST_CYCLES). Silicon BUSY asserts when
+    /// the first conversion actually runs, not at the task write; the
+    /// acquisition window after each SAMPLE (and after a completion's
+    /// re-trigger) is a real BUSY==0 interval the disable spin can
+    /// observe even if a stray PPI SAMPLE lands first. Without the
+    /// delay, a completion immediately followed by a re-SAMPLE task
+    /// (PPI TIMER mode) re-asserts BUSY before the spinning thread
+    /// executes another STATUS read, closing the window entirely.
+    busy_at: u64,
     ch_pselp: [u32; 8],
     ch_pseln: [u32; 8],
     ch_config: [u32; 8],
@@ -85,7 +96,7 @@ impl Default for Saadc {
         Self { enabled: false, ev_started: false, ev_end: false,
                ev_done: false, ev_resultdone: false, ev_cal: false,
                ev_stopped: false, ev_limith: [false; 8], ev_limitl: [false; 8],
-               intenset: 0, busy: false, ch_pselp: [0xFFFFFFFF; 8], ch_pseln: [0xFFFFFFFF; 8],
+               intenset: 0, busy: false, busy_at: 0, ch_pselp: [0xFFFFFFFF; 8], ch_pseln: [0xFFFFFFFF; 8],
                ch_config: [0; 8], ch_limlo: [0; 8], ch_limhi: [0; 8],
                analog_count: [0; 8], ch_result: [0; 8],
                resolution: 1, oversample: 0, samplerate: 0,
@@ -140,7 +151,7 @@ impl Peripheral for Saadc {
             }
             0x304 => self.intenset,
             0x300 => self.intenset, // INTEN reads the enable word
-            0x400 => self.busy as u32, // STATUS: conversion in progress
+            0x400 => (self.busy && instruction_count() >= self.busy_at) as u32, // STATUS: converting (after first TACQ+TCCONV of the sequence)
             0x500 => self.enabled as u32,
             0x510..=0x58F if ((offset - 0x510) & 0xF) < 0xD => {
                 // CH[n] block: PSELP+0, PSELN+4, CONFIG+8, LIMIT+12.
@@ -202,6 +213,12 @@ impl Peripheral for Saadc {
                         // (END before driver registration orphans the batch).
                         self.res_ready_at = instruction_count()
                             .wrapping_add(self.res_maxcnt as u64 * SAMPLE_COST_CYCLES);
+                        // BUSY asserts only after the first sample's
+                        // acquisition+conversion window (silicon TACQ+
+                        // TCCONV), leaving a BUSY==0 interval after
+                        // every (re-)trigger — see busy_at.
+                        self.busy_at = instruction_count()
+                            .wrapping_add(SAMPLE_COST_CYCLES);
                     }
                 } else {
                     self.ev_end = true; self.ev_done = true;
@@ -573,10 +590,45 @@ mod tests {
         sys.p.write(&sys, 0x40007630, 4, 1);
         sys.p.write(&sys, 0x40007000, 4, 1); // START
         sys.p.write(&sys, 0x40007004, 4, 1); // SAMPLE stages driver job
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "acquisition window: not busy yet");
+        crate::system::INSTRUCTION_COUNT.fetch_add(SAMPLE_COST_CYCLES, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(sys.p.read(&sys, 0x40007400, 4), 1, "busy while staged");
         complete_result(&sys, 1);
         assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "idle after complete");
         // 2nd run: fresh default idle.
+        assert!(!Saadc::default().busy);
+    }
+    #[test]
+    fn busy_window_after_complete_and_resample() {
+        // Regression (pin-switch long-run wedge): CODAL's ADC disable
+        // spins on STATUS==0 while a PPI-driven scan may re-trigger
+        // SAMPLE at any tick. Sequence: complete_result -> guest
+        // observes BUSY==0 -> re-SAMPLE (stray PPI task) -> BUSY must
+        // stay 0 through the first sample's TACQ+TCCONV window so the
+        // spin still observes it, then assert busy while converting.
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0x4000762C, 4, 0x20002000);
+        sys.p.write(&sys, 0x40007630, 4, 1);
+        sys.p.write(&sys, 0x40007500, 4, 1);
+        sys.p.write(&sys, 0x40007000, 4, 1);
+        sys.p.write(&sys, 0x40007004, 4, 1); // SAMPLE
+        crate::system::INSTRUCTION_COUNT.fetch_add(SAMPLE_COST_CYCLES, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 1, "busy after acquisition");
+        let t = take_result(&sys).expect("staged");
+        assert_eq!(t, (0x20002000, 1));
+        complete_result(&sys, 1);
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "guest observes BUSY==0 after complete");
+        sys.p.write(&sys, 0x40007004, 4, 1); // stray re-SAMPLE (PPI)
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "BUSY==0 through re-trigger acquisition");
+        crate::system::INSTRUCTION_COUNT.fetch_add(SAMPLE_COST_CYCLES - 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "still acquiring at window-1");
+        crate::system::INSTRUCTION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 1, "busy once first sample converts");
+        complete_result(&sys, 1);
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "idle after 2nd complete");
+        // 2nd run on a fresh system: no leaked busy state.
+        let sys2 = test_dummy_system();
+        assert_eq!(sys2.p.read(&sys2, 0x40007400, 4), 0, "fresh: idle");
         assert!(!Saadc::default().busy);
     }
 }
