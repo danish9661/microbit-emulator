@@ -29,6 +29,11 @@ pub struct QspiNrf {
     erase_ptr: u32,
     erase_len: u32,
     erase_pending: bool,
+    ifconfig0: u32,
+    cinstrconf: u32,
+    cinstrdatacnt: u32,
+    cinstrdat0: u32,
+    cinstrdat1: u32,
 }
 
 impl Default for QspiNrf {
@@ -36,7 +41,8 @@ impl Default for QspiNrf {
         Self { enabled: false, ev_ready: false, intenset: 0,
                read_src: 0, read_dst: 0, read_cnt: 0, read_pending: false,
                write_src: 0, write_dst: 0, write_cnt: 0, write_pending: false,
-               erase_ptr: 0, erase_len: 0, erase_pending: false }
+               erase_ptr: 0, erase_len: 0, erase_pending: false,
+               ifconfig0: 0, cinstrconf: 0, cinstrdatacnt: 0, cinstrdat0: 0, cinstrdat1: 0 }
     }
 }
 
@@ -48,6 +54,73 @@ impl QspiNrf {
         if self.intenset & 1 != 0 {
             sys.p.nvic.borrow_mut().set_intr_pending(41);
         }
+    }
+    /// Execute a short custom instruction (<=8 data bytes via
+    /// CINSTRDAT0/1) against the registered flash image. Covers the
+    /// W25Q command set CP's spi_flash driver issues at init/mount:
+    /// JEDEC ID (0x9F), Read Status (0x05/0x35), Write Enable (0x06),
+    /// Read Data (0x03, addr24 in DAT0.B0..B2), Page Program (0x02),
+    /// Sector/Block/Chip Erase (0x20/0xD8/0xC7), power modes (0xB9/0xAB).
+    /// Unknown opcodes complete READY without side effects (guest
+    /// polls READY with timeout; a hung peripheral is worse).
+    fn exec_cinstr_short(&mut self, sys: &System) {
+        let opcode = ((self.cinstrconf >> 8) & 0xFF) as u8;
+        let length = (self.cinstrconf & 0xF) as usize; // total incl opcode (1..9)
+        let dat0 = self.cinstrdat0;
+        let dat1 = self.cinstrdat1;
+        let tx: [u8; 8] = [
+            dat0 as u8, (dat0 >> 8) as u8, (dat0 >> 16) as u8, (dat0 >> 24) as u8,
+            dat1 as u8, (dat1 >> 8) as u8, (dat1 >> 16) as u8, (dat1 >> 24) as u8,
+        ];
+        let mut rx = [0u8; 8];
+        let mut img_guard = None;
+        if let Some(m) = QSPI_FLASH.get() {
+            img_guard = Some(m.lock().unwrap());
+        }
+        let mut img: Option<&mut Vec<u8>> = img_guard.as_deref_mut().and_then(|m| m.get_mut("QSPI"));
+        let addr24 = |tx: &[u8; 8]| ((tx[0] as u32) << 16) | ((tx[1] as u32) << 8) | tx[2] as u32;
+        match opcode {
+            0x9F => { rx[0] = 0xEF; rx[1] = 0x40; rx[2] = 0x17; } // W25Q64JV JEDEC
+            0x05 | 0x35 => { rx[0] = 0x00; } // status: not busy, WEL=0
+            0x03 => {
+                let a = addr24(&tx) as usize;
+                if let Some(im) = img.as_deref() {
+                    for i in 0..8 { rx[i] = im.get(a + i).copied().unwrap_or(0xFF); }
+                } else { rx = [0xFF; 8]; }
+            }
+            0x02 => {
+                let a = addr24(&tx) as usize;
+                let n = length.saturating_sub(4).min(8);
+                if let Some(im) = img.as_deref_mut() {
+                    for i in 0..n {
+                        if a + i < im.len() { im[a + i] &= tx[3 + i]; }
+                    }
+                }
+            }
+            0x20 | 0xD8 => {
+                let a = addr24(&tx) as usize;
+                let n = if opcode == 0x20 { 4096 } else { 65536 };
+                if let Some(im) = img.as_deref_mut() {
+                    for i in 0..n { if a + i < im.len() { im[a + i] = 0xFF; } }
+                }
+            }
+            0xC7 => {
+                if let Some(im) = img.as_deref_mut() { for b in im.iter_mut() { *b = 0xFF; } }
+            }
+            _ => { /* WREN/power/unknown: accept, no data */ }
+        }
+        drop(img);
+        drop(img_guard);
+        let n = length.saturating_sub(1).min(8);
+        let mut v0: u32 = 0;
+        let mut v1: u32 = 0;
+        for i in 0..n {
+            if i < 4 { v0 |= (rx[i] as u32) << (8 * i); } else { v1 |= (rx[i] as u32) << (8 * (i - 4)); }
+        }
+        self.cinstrdat0 = v0;
+        self.cinstrdat1 = v1;
+        self.ev_ready = true;
+        self.fire(sys);
     }
 }
 
@@ -207,6 +280,11 @@ impl Peripheral for QspiNrf {
             0x528 => self.write_cnt,
             0x52C => self.erase_ptr,
             0x530 => self.erase_len,
+            0x504 => self.ifconfig0,
+            0x560 => self.cinstrconf,
+            0x564 => self.cinstrdat0,
+            0x568 => self.cinstrdat1,
+            0x578 => self.cinstrdatacnt,
             _ => 0,
         }
     }
@@ -252,6 +330,25 @@ impl Peripheral for QspiNrf {
             0x528 => self.write_cnt = value & 0xFFFF_FF,
             0x52C => self.erase_ptr = value,
             0x530 => self.erase_len = value & 1,
+            0x504 => self.ifconfig0 = value,
+            0x564 => self.cinstrdat0 = value,
+            0x568 => self.cinstrdat1 = value,
+            0x578 => self.cinstrdatacnt = value & 0x1FF,
+            0x560 => {
+                self.cinstrconf = value;
+                // Short custom instruction (LFEN=0): executes on CINSTRCONF
+                // write (nrfx_qspi_cinstr_xfer: set DAT, clear READY, write
+                // CONF, poll READY). Data <=8 bytes via CINSTRDAT0/1.
+                // Field layout (nRF52833 PS): LENGTH bits[3:0] (total bytes
+                // incl. opcode, 1..9), OPCODE bits[15:8], LFEN bit[25?].
+                // LFEN is bit 25 in the PS layout used here via mask below;
+                // long-mode (LFEN) transfers go through EasyDMA paths and
+                // are not executed synchronously here.
+                const LFEN: u32 = 1 << 25;
+                if value & LFEN == 0 {
+                    self.exec_cinstr_short(sys);
+                }
+            }
             _ => {}
         }
     }
@@ -261,6 +358,28 @@ impl Peripheral for QspiNrf {
 mod tests {
     use super::*;
     use crate::system::test_dummy_system;
+    #[test]
+    fn cinstr_short_jedec_and_status() {
+        // Short custom instruction executes on CINSTRCONF write:
+        // JEDEC ID (0x9F) returns W25Q64 id in CINSTRDAT0 + READY;
+        // RDSR (0x05) returns 0x00. (CircuitPython spi_flash init path.)
+        let _g = crate::system::lock_boot();
+        let sys = test_dummy_system();
+        qspi_clear();
+        qspi_register_flash("QSPI", &[0xFF; 64]);
+        let mut q = QspiNrf::default();
+        let conf = |opcode: u32, length: u32| (opcode << 8) | length;
+        q.write(&sys, 0x560, conf(0x9F, 4)); // JEDEC: opcode+3 data bytes
+        assert_eq!(q.read(&sys, 0x564) & 0xFF, 0xEF, "JEDEC manufacturer");
+        assert_eq!((q.read(&sys, 0x564) >> 8) & 0xFF, 0x40, "JEDEC mem type");
+        assert_eq!((q.read(&sys, 0x564) >> 16) & 0xFF, 0x17, "JEDEC capacity (64Mbit)");
+        assert_eq!(q.read(&sys, 0x104), 1, "READY after short instr");
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x560, conf(0x05, 2)); // RDSR
+        assert_eq!(q.read(&sys, 0x564) & 0xFF, 0x00, "status not busy");
+        assert_eq!(q.read(&sys, 0x104), 1, "READY after RDSR");
+        qspi_clear();
+    }
     #[test]
     fn activate_sets_ready_event() {
         let sys = test_dummy_system();
