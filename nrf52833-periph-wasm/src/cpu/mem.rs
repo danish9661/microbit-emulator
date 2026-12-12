@@ -442,8 +442,14 @@ impl Memory for FlatMemory {
             // erase->program ordering deterministic.
             let ep = crate::system::NVMC_ERASE_PENDING.load(std::sync::atomic::Ordering::Relaxed);
             if ep != 0xFFFF_FFFF && addr >= ep && addr.wrapping_sub(ep) < 4096 {
-                let base = (ep - self.flash_base) as usize;
-                for b in &mut self.flash[base..base + 4096] { *b = 0xff; }
+                // Bounds-checked (defense in depth): NVMC staging now
+                // validates the page is inside flash, but a stale/global
+                // pending value must never slice-panic the host (wasm
+                // trap = instance DoS from guest-controlled ERASEPAGE).
+                let base = (ep.wrapping_sub(self.flash_base)) as usize;
+                if let Some(page) = self.flash.get_mut(base..base.saturating_add(4096)) {
+                    for b in page { *b = 0xff; }
+                }
                 crate::system::NVMC_ERASE_PENDING.store(0xFFFF_FFFF, std::sync::atomic::Ordering::Relaxed);
             }
             self.watch(addr, true);

@@ -983,7 +983,16 @@ impl Cpu {
             }
             let pc = self.regs.r[15] & !1;
             if TRACE_ON.load(Ordering::Relaxed) {
-                TRACE_BUF.lock().unwrap().push(pc);
+                let mut buf = TRACE_BUF.lock().unwrap();
+                buf.push(pc);
+                // Bound host memory: trace is opt-in debug, but an
+                // enabled trace at full speed grows ~256 MB/s of PCs.
+                // Drop the oldest half when full (amortized; take_trace
+                // consumers debug recent execution, not whole runs).
+                if buf.len() > (1 << 20) {
+                    let drop_n = buf.len() / 2;
+                    buf.drain(..drop_n);
+                }
             }
             // Precise bus fault on a wild fetch: raise before executing
             // anything (a deferred dummy-NOP would advance PC and let the

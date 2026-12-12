@@ -134,7 +134,7 @@ impl Peripheral for Nvmc {
                 // stages into a write-protected ACL region.
                 if self.config == 2 {
                     let base = value & !0xFFF;
-                    if !self.acl_write_blocked(base, 4096) {
+                    if base < 0x80000 && !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
                         crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -144,7 +144,7 @@ impl Peripheral for Nvmc {
                 // ERASEPCR0: same page-erase contract as ERASEPAGE.
                 if self.config == 2 {
                     let base = value & !0xFFF;
-                    if !self.acl_write_blocked(base, 4096) {
+                    if base < 0x80000 && !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
                         crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -162,7 +162,7 @@ impl Peripheral for Nvmc {
                 // ERASEPAGEPARTIAL: page erase with the CFG extent.
                 if self.config == 2 {
                     let base = value & !0xFFF;
-                    if !self.acl_write_blocked(base, 4096) {
+                    if base < 0x80000 && !self.acl_write_blocked(base, 4096) {
                         self.erase_pending = Some(base);
                         crate::system::NVMC_ERASE_PENDING.store(base, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -370,6 +370,29 @@ mod tests {
         sys.p.write(&sys, 0x4001_E504, 4, 0);
         mem.write8(0x0007_4001, 0x77);
         assert_eq!(mem.read8(0x0007_4001), 0x33);
+    }
+    #[test]
+    fn erasepage_out_of_flash_refused() {
+        // Security regression: guest-controlled ERASEPAGE values outside
+        // the 512 KB flash must never stage (the lazy-erase slice in
+        // mem.rs would panic = wasm trap / instance DoS).
+        use crate::system::test_dummy_system;
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0x4001E504, 4, 2); // CONFIG=EEN
+        for bad in [0x0008_0000u32, 0x7FF0_0000, 0xFFFF_F000] {
+            sys.p.write(&sys, 0x4001E508, 4, bad);
+            assert!(take_erase(&sys).is_none(), "ERASEPAGE {bad:#x} must not stage");
+        }
+        // Last valid flash page (0x7F000, +4096 == 0x80000) still stages.
+        sys.p.write(&sys, 0x4001E508, 4, 0x0007_F000);
+        assert_eq!(take_erase(&sys), Some(0x0007_F000), "last in-flash page stages");
+        // Defense in depth at the mem layer: a stale global pending
+        // value outside flash must not panic on the next flash write.
+        let mut mem = crate::cpu::mem::FlatMemory::new(512 * 1024, 128 * 1024);
+        crate::system::NVMC_ERASE_PENDING.store(0x7FF0_0000, std::sync::atomic::Ordering::Relaxed);
+        mem.write8(0x0007_4000, 0x42); // in_flash arm evaluates the pending erase first
+        assert_eq!(mem.read8(0x0007_4000), 0x00, "REN: store ignored, no panic");
+        crate::system::NVMC_ERASE_PENDING.store(0xFFFF_FFFF, std::sync::atomic::Ordering::Relaxed);
     }
     #[test]
     fn acl_regions_sticky_and_block_erase() {
