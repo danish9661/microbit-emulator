@@ -207,9 +207,11 @@ for (const mn of ["bluetooth"]) {
   r = execRepl("print('GSTF', accelerometer.current_gesture(), accelerometer.is_gesture('freefall'))");
   cell("gesture freefall", r.out.includes("GSTF freefall True"), grab(r.out, /GSTF.*/));
   // shake: guest polls current_gesture() every 10ms guest-time while the
-  // host alternates extreme vectors every ~312ms virtual. XFAIL evidence:
-  // guest never reports 'shake' under 15ms / 156ms / 312ms alternation or
-  // guest-side polling (400-600 iters) in audit probes.
+  // host alternates extreme vectors every ~50ms virtual (160 pumps).
+  // CODAL shake = zero-crossings of >400mg axes, threshold 4, decay after
+  // 10 samples without crossing (codal-core Accelerometer.cpp) — with
+  // the per-sample DRDY model (50Hz ODR) crossings land every ~2-3
+  // samples and accumulate to threshold. (312ms segments decayed first.)
   {
     const esc = (s) => s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n");
     const code = "for i in range(600):\n g=accelerometer.current_gesture()\n if g=='shake':\n  print('SHAKESEEN', i)\n sleep(10)";
@@ -217,11 +219,11 @@ for (const mn of ["bluetooth"]) {
     send(`exec('${esc(code)}')\r`);
     for (let k = 0; k < 40000; k++) {
       if (LOG.slice(startLog).includes("\r\nSHAKESEEN")) break;
-      if (k % 1000 === 0) lsm.setAccel((k / 1000) % 2 ? { x: 3000, y: -2000, z: 1500 } : { x: -3000, y: 2000, z: -1500 });
+      if (k % 160 === 0) lsm.setAccel((k / 160) % 2 ? { x: 3000, y: -2000, z: 1500 } : { x: -3000, y: 2000, z: -1500 });
       pump();
     }
     const seenShake = LOG.slice(startLog).includes("\r\nSHAKESEEN");
-    cell("gesture shake", seenShake, seenShake ? grab(LOG.slice(startLog), /SHAKESEEN.*/) : "never reported in 600 guest polls under alternating ±2000mg drive", true);
+    cell("gesture shake", seenShake, seenShake ? grab(LOG.slice(startLog), /SHAKESEEN.*/) : "never reported in 600 guest polls under alternating ±2000mg drive");
     pumps(30000, () => (LOG.slice(startLog).match(/>>> /g) || []).length >= 1 && !uartOut.length);
     lsm.setAccel({ x: 0, y: 0, z: 1000 }); pumps(4000);
   }

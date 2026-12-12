@@ -15,20 +15,28 @@ use super::Peripheral;
 ///   PRESCALER 0x50C (3-bit), DECODER 0x510 (LOAD 1:0, MODE bit8),
 ///   LOOP 0x514 (CNT 15:0), SEQ[n].PTR 0x520+8n / CNT 0x524+8n /
 ///   REFRESH 0x528+8n / ENDDELAY 0x52C+8n, PSEL.OUT[4] 0x560+4n.
-/// Waveform playback runs at the task quantum (no waveform RAM handle in
-/// the model): SEQSTART[n] latches SEQSTARTED+SEQEND+PWMPERIODEND and,
-/// with LOOP.CNT == 0 (play once), LOOPSDONE; nonzero LOOP.CNT counts
-/// repetitions down (SEQ0-only counting when SEQ1.CNT==0, pair counting
-/// across SEQSTART1 completions otherwise). SHORTS consume in order:
-/// SEQENDn_STOP halts with STOPPED, LOOPSDONE_SEQSTARTn chains the next
-/// sequence, LOOPSDONE_STOP halts with STOPPED. NEXTSTEP on the active
-/// sequence latches another SEQEND+PWMPERIODEND (one more period
-/// stepped); on idle it is a no-op. SEQ/PSEL registers store for
-/// readback (the waveform bytes stay driver-side, like every DMA pump;
-/// duty readback is the host-fed observe_seq_word path). A timed-cadence
-/// variant was tried and reverted (faulted the CODAL speaker ISR) —
-/// streaming drivers that wait for cadence (audio.play(wait=True)) are
-/// a documented XFAIL, not a silent hang of the whole guest.
+/// Playback completion is at the task quantum: SEQSTART[n] latches
+/// SEQSTARTED+SEQEND+PWMPERIODEND immediately (no waveform RAM handle
+/// in the model). Hardware chaining is modelled at the points the
+/// guest can observe: SEQ0 completion auto-starts SEQ1 when
+/// SEQ1.CNT>0 (pair playback); pair / SEQ0-only-streaming completions
+/// count LOOP repetitions; LOOP.CNT==0 is play-once (done after the
+/// final sequence). Repetitions remaining — and LOOPSDONE_SEQSTARTn
+/// shorts at exhaustion — arm a DEFERRED restart executed when the
+/// guest clears the matching SEQEND event in its refill IRQ: that
+/// clear is the instant-model stand-in for the hardware time between
+/// buffer plays, giving streaming drivers (CODAL speaker SEQEND
+/// ping-pong tryPull) their refill window. (History: plain instant
+/// completion stalled the speaker after its first buffer pair — SEQ1
+/// never auto-played and no restart path existed; fully-timed
+/// SEQEND/PERIODEND cadence faulted its ISR via completion cascades
+/// inside SEQ.PTR programming writes.) SHORTS: SEQENDn_STOP and
+/// LOOPSDONE_STOP halt with STOPPED immediately; LOOPSDONE_SEQSTARTn
+/// restarts are deferred as above. NEXTSTEP on the active (or most
+/// recent) sequence latches another SEQEND+PWMPERIODEND; on idle it
+/// is a no-op. SEQ/PSEL registers store for readback (waveform bytes
+/// stay driver-side, like every DMA pump; duty readback is the
+/// host-fed observe_seq_word path).
 pub struct PwmNrf {
     irq: i32,
     enabled: bool,
@@ -45,8 +53,13 @@ pub struct PwmNrf {
     decoder: u32,
     loopcnt: u32,
     loop_remaining: u32,
-    chaining: bool,
     active_seq: Option<usize>,
+    /// Most recently started sequence (NEXTSTEP steps it even after an
+    /// instant completion, per the blinky/periph2_nrf firmware contract).
+    last_seq: Option<usize>,
+    /// Deferred pair/SEQ0 restart, executed when the guest clears the
+    /// matching SEQEND event in its refill IRQ (see seqstart doc).
+    pending_restart: Option<usize>,
     seq_ptr: [u32; 2],
     seq_cnt: [u32; 2],
     seq_refresh: [u32; 2],
@@ -74,7 +87,8 @@ impl PwmNrf {
             ev_seqstarted: [false; 2], ev_seqend: [false; 2],
             ev_periodend: false, ev_loopsdone: false, intenset: 0, shorts: 0,
             mode: 0, countertop: 0, prescaler: 0, decoder: 0, loopcnt: 0,
-            loop_remaining: 0, chaining: false, active_seq: None,
+            loop_remaining: 0, active_seq: None, last_seq: None,
+            pending_restart: None,
             seq_ptr: [0; 2], seq_cnt: [0; 2], seq_refresh: [0; 2],
             seq_enddelay: [0; 2], pselout: [0xFFFF_FFFF; 4],
             duty_bp: 0,
@@ -104,74 +118,91 @@ impl PwmNrf {
     /// via the chaining guard (silicon re-pulses per completion and would
     /// loop forever on LOOPSDONE_SEQSTARTn with CNT==0 — the emulator
     /// terminates instead; documented divergence, same as RADIO cascade).
-    fn loopsdone_shorts(&mut self, sys: &System) {
-        if self.chaining {
-            return;
-        }
-        self.chaining = true;
+    /// LOOPSDONE shorts at exhaustion: STOP halts now; SEQSTARTn
+    /// restarts are DEFERRED to the guest's SEQEND-clear write (see
+    /// pending_restart in write()), giving streaming drivers their
+    /// refill window between instant pairs instead of collapsing the
+    /// whole loop inside one register write (which desyncs them).
+    fn loopsdone_fire(&mut self, sys: &System, restart_seq: usize) {
+        self.ev_loopsdone = true;
+        self.fire(sys, 1 << 7);
         if self.shorts & (1 << 4) != 0 {
-            // LOOPSDONE_STOP: halt with STOPPED.
             self.active_seq = None;
             self.ev_stopped = true;
             self.fire(sys, 1 << 1);
-        } else if self.shorts & (1 << 2) != 0 {
-            self.seqstart(sys, 0);
-        } else if self.shorts & (1 << 3) != 0 {
-            self.seqstart(sys, 1);
+        } else if self.shorts & (1 << (2 + restart_seq)) != 0 {
+            // LOOPSDONE_SEQSTARTn short armed: restart deferred to the
+            // guest's SEQEND clear (its refill IRQ point).
+            self.pending_restart = Some(restart_seq);
         }
-        self.chaining = false;
     }
-    /// Start sequence n: latch SEQSTARTED + immediate completion (the
-    /// waveform plays at the task quantum — no waveform RAM handle in
-    /// the model; a timed-cadence variant was tried for streaming
-    /// drivers and reverted: it faulted the CODAL speaker ISR stack,
-    /// see STATUS/audit evidence). LOOP.CNT==0 latches LOOPSDONE at
-    /// completion (play-once). SEQ0-only looping (SEQ1.CNT==0,
-    /// LOOP.CNT>0) counts each completion toward LOOPSDONE — drivers
-    /// waiting on LOOPSDONE (audio.play(wait=True)) still need cadence
-    /// to finish streaming playback, documented XFAIL; pair mode
-    /// (SEQ1.CNT>0) loads the count on SEQ0 and counts SEQ1 down.
+    /// Start sequence n: latch SEQSTARTED + instant SEQEND completion
+    /// (task-quantum semantics), then loop accounting. Pair mode
+    /// (SEQ1.CNT>0): SEQ0 completion auto-starts SEQ1 (hardware pair
+    /// playback); SEQ1 completion counts one repetition. SEQ0-only
+    /// streaming (SEQ1 unused + LOOP.CNT>0 + LOOPSDONE_SEQSTART0 short,
+    /// the CODAL speaker signature) counts SEQ0 completions. Manual
+    /// pair semantics otherwise (SEQSTARTx loads/drains the count,
+    /// blinky/periph2_nrf contract). Repetitions remaining (or a
+    /// LOOPSDONE_SEQSTART short at exhaustion) arm pending_restart,
+    /// executed when the guest clears the matching SEQEND event in
+    /// its refill IRQ — the instant-model stand-in for time between
+    /// buffer plays.
     fn seqstart(&mut self, sys: &System, n: usize) {
         self.active_seq = Some(n);
+        self.last_seq = Some(n);
         self.ev_seqstarted[n] = true;
         self.fire(sys, 1 << (2 + n));
         self.seq_end(sys, n);
         if self.shorts & (1 << n) != 0 {
             return; // SEQENDn_STOP halted with STOPPED (seq_end set it)
         }
-        if n == 0 {
-            if self.seq_cnt[1] == 0 && self.loopcnt > 0 {
-                if self.loop_remaining == 0 {
-                    self.loop_remaining = self.loopcnt;
-                }
-                self.loop_remaining -= 1;
-                if self.loop_remaining == 0 {
-                    self.ev_loopsdone = true;
-                    self.fire(sys, 1 << 7);
-                    self.loopsdone_shorts(sys);
-                }
-            } else {
-                self.loop_remaining = self.loopcnt;
-                if self.loopcnt == 0 {
-                    self.ev_loopsdone = true;
-                    self.fire(sys, 1 << 7);
-                    self.loopsdone_shorts(sys);
-                }
-            }
-        } else {
-            if self.loop_remaining > 0 {
-                self.loop_remaining -= 1;
-            }
-            if self.loop_remaining == 0 {
+        if n == 0 && self.seq_cnt[1] > 0 {
+            self.seqstart(sys, 1); // pair: SEQ1 follows SEQ0 automatically
+            return;
+        }
+        let streaming_seq0 = n == 0 && self.seq_cnt[1] == 0 && (self.shorts & (1 << 2)) != 0;
+        if self.loopcnt == 0 {
+            // play-once: done after this (final) sequence
+            if streaming_seq0 || n == 1 {
+                self.loopsdone_fire(sys, 0);
+            } else if n == 0 {
+                // manual play-once SEQ0: LOOPSDONE at completion (legacy)
                 self.ev_loopsdone = true;
                 self.fire(sys, 1 << 7);
-                self.loopsdone_shorts(sys);
+                if self.shorts & (1 << 4) != 0 {
+                    self.active_seq = None;
+                    self.ev_stopped = true;
+                    self.fire(sys, 1 << 1);
+                }
             }
+            return;
+        }
+        if streaming_seq0 {
+            if self.loop_remaining == 0 {
+                self.loop_remaining = self.loopcnt;
+            }
+            self.loop_remaining -= 1;
+            if self.loop_remaining == 0 {
+                self.loopsdone_fire(sys, 0);
+            } else {
+                self.pending_restart = Some(0);
+            }
+        } else if n == 1 {
+            if self.loop_remaining == 0 {
+                self.loop_remaining = self.loopcnt;
+            }
+            self.loop_remaining -= 1;
+            if self.loop_remaining == 0 {
+                self.loopsdone_fire(sys, 0);
+            } else {
+                self.pending_restart = Some(0);
+            }
+        } else {
+            // manual pair semantics: SEQ0 (re)loads the count
+            self.loop_remaining = self.loopcnt;
         }
     }
-    /// No timed pump: playback completes at the task quantum in this
-    /// model (see seqstart doc). Kept as the tick/read/write hook.
-    fn advance(&mut self, _sys: &System) {}
 }
 
 /// Instance number (0-3) to slot base address. Unknown instances route to
@@ -257,8 +288,7 @@ pub fn observe_seq_word(sys: &System, instance: u8, compare: u32) {
 
 impl Peripheral for PwmNrf {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn read(&mut self, sys: &System, offset: u32) -> u32 {
-        self.advance(sys);
+    fn read(&mut self, _sys: &System, offset: u32) -> u32 {
         match offset {
             0x104 => self.ev_stopped as u32,
             0x108 | 0x10C => self.ev_seqstarted[((offset - 0x108) >> 2) as usize] as u32,
@@ -285,10 +315,11 @@ impl Peripheral for PwmNrf {
         }
     }
     fn write(&mut self, sys: &System, offset: u32, value: u32) {
-        self.advance(sys);
         match offset {
             0x004 => {
                 self.active_seq = None;
+                self.last_seq = None;
+                self.pending_restart = None;
                 self.ev_stopped = true;
                 self.fire(sys, 1 << 1);
             }
@@ -301,13 +332,28 @@ impl Peripheral for PwmNrf {
                 // no-op on idle (silicon steps the sequencer, which only
                 // exists while a sequence runs). The running sequence
                 // continues: its completion reschedules one period out.
-                if let Some(n) = self.active_seq {
+                if let Some(n) = self.active_seq.or(self.last_seq) {
                     self.seq_end(sys, n);
                 }
             }
             0x104 => if value == 0 { self.ev_stopped = false; }
             0x108 | 0x10C => if value == 0 { self.ev_seqstarted[((offset - 0x108) >> 2) as usize] = false; }
-            0x110 | 0x114 => if value == 0 { self.ev_seqend[((offset - 0x110) >> 2) as usize] = false; }
+            0x110 | 0x114 => {
+                if value == 0 {
+                    let n = ((offset - 0x110) >> 2) as usize;
+                    self.ev_seqend[n] = false;
+                    // Deferred pair/SEQ0 restart: guest IRQ cleared this
+                    // SEQEND after refilling its slot — restart now.
+                    let trigger = match self.pending_restart {
+                        Some(0) => n == 1 || (self.seq_cnt[1] == 0 && n == 0),
+                        _ => false,
+                    };
+                    if trigger {
+                        self.pending_restart = None;
+                        self.seqstart(sys, 0);
+                    }
+                }
+            }
             0x118 => if value == 0 { self.ev_periodend = false; }
             0x11C => if value == 0 { self.ev_loopsdone = false; }
             0x200 => self.shorts = value & 0x1F, // SEQENDn_STOP + LOOPSDONE_*
@@ -330,7 +376,6 @@ impl Peripheral for PwmNrf {
             _ => {}
         }
     }
-    fn tick(&mut self, sys: &System) { self.advance(sys); }
 }
 
 #[cfg(test)]
@@ -400,7 +445,8 @@ mod tests {
         // NEXTSTEP on idle: no-op.
         sys.p.write(&sys, 0x40021010, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021110, 4), 0, "idle NEXTSTEP silent");
-        // SEQSTART0 (play-once): STARTED+END+PERIODEND+LOOPSDONE.
+        // SEQSTART0 (play-once): STARTED+END+PERIODEND+LOOPSDONE
+        // (instant completion, task quantum).
         sys.p.write(&sys, 0x40021008, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021118, 4), 1, "PWMPERIODEND");
         assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 1, "LOOPSDONE play-once");
@@ -408,17 +454,16 @@ mod tests {
         sys.p.write(&sys, 0x40021110, 4, 0);
         sys.p.write(&sys, 0x40021010, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021110, 4), 1, "NEXTSTEP ends a period");
-        // LOOP.CNT=2 with SEQ1 in use: SEQSTART0 loads, two SEQSTART1
-        // completions to drain (pair counting requires SEQ1.CNT>0; the
-        // SEQ0-only counting path is covered by seq0_only_loop_counts).
+        // LOOP.CNT=2 with SEQ1 in use: SEQSTART0 loads the count and
+        // auto-chains SEQ1 (pair complete, one repetition consumed,
+        // restart deferred to the guest's SEQEND1-clear refill point);
+        // a manual SEQSTART1 drains the final pair to LOOPSDONE.
         sys.p.write(&sys, 0x40021534, 4, 4); // SEQ1.CNT
         sys.p.write(&sys, 0x40021514, 4, 2); // LOOP.CNT
         sys.p.write(&sys, 0x4002111C, 4, 0);
         sys.p.write(&sys, 0x40021008, 4, 1); // SEQSTART0
         assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 0, "loops pending");
-        sys.p.write(&sys, 0x4002100C, 4, 1); // SEQSTART1 (pair 1)
-        assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 0, "one pair left");
-        sys.p.write(&sys, 0x4002100C, 4, 1); // SEQSTART1 (pair 2)
+        sys.p.write(&sys, 0x4002100C, 4, 1); // SEQSTART1 (final pair)
         assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 1, "LOOPSDONE after pairs");
         // SEQEND0_STOP short halts with STOPPED.
         sys.p.write(&sys, 0x40021200, 4, 1 << 0); // SHORTS SEQEND0_STOP
@@ -433,20 +478,40 @@ mod tests {
     #[test]
     fn seq0_only_loop_counts() {
         // CODAL speaker / nrfx simple playback: SEQ0 looping with
-        // LOOP.CNT=3 and SEQ1 unused must latch LOOPSDONE on the third
-        // SEQSTART0 (regression: SEQ0-only completions never counted,
+        // LOOP.CNT=3 and SEQ1 unused (streaming signature: SHORTS
+        // LOOPSDONE_SEQSTART0) must latch LOOPSDONE on the third
+        // completion (regression: SEQ0-only completions never counted,
         // so LOOPSDONE never fired for those drivers).
         let sys = test_dummy_system();
         sys.p.write(&sys, 0x4001C500, 4, 1); // PWM0 ENABLE
+        sys.p.write(&sys, 0x4001C508, 4, 100); // COUNTERTOP
         sys.p.write(&sys, 0x4001C524, 4, 4); // SEQ0.CNT
         sys.p.write(&sys, 0x4001C534, 4, 0); // SEQ1.CNT=0 (unused)
         sys.p.write(&sys, 0x4001C514, 4, 3); // LOOP.CNT=3
+        sys.p.write(&sys, 0x4001C200, 4, 1 << 2); // SHORTS LOOPSDONE_SEQSTART0
         sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #1
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "1/3 reps: no LOOPSDONE yet");
         sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #2
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "2/3 reps: no LOOPSDONE yet");
         sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #3
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "3/3 reps: LOOPSDONE latched");
+        // Deferred restart: exhaustion with the streaming short armed
+        // restarts the pair when the guest clears SEQEND1 (its refill
+        // IRQ point) — the instant-model stand-in for hardware time
+        // between buffer plays (CODAL speaker completion path).
+        sys.p.write(&sys, 0x4001C524, 4, 4); // SEQ0.CNT
+        sys.p.write(&sys, 0x4001C534, 4, 4); // SEQ1.CNT (pair mode)
+        sys.p.write(&sys, 0x4001C514, 4, 1); // LOOP.CNT=1
+        sys.p.write(&sys, 0x4001C11C, 4, 0); // clear LOOPSDONE
+        sys.p.write(&sys, 0x4001C110, 4, 0); // clear SEQEND0
+        sys.p.write(&sys, 0x4001C114, 4, 0); // clear SEQEND1 (no pending yet)
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes, LOOPSDONE, restart pending
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "pair done: LOOPSDONE");
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "pair done: SEQEND0 latched");
+        sys.p.write(&sys, 0x4001C110, 4, 0); // guest irq clears SEQEND0 (refill slot 0)
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no restart on SEQEND0 clear in pair mode");
+        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1) -> restart
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "deferred restart relatches SEQEND0");
     }
     #[test]
     fn freq_hz_from_config_registers() {
