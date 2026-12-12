@@ -180,13 +180,20 @@ _start:
     cmp r1, #0xAB
     bne bad
 
-    /* SAADC: START -> STATUS busy; CAL -> CALIBRATEDONE; STOP idles */
+    /* SAADC: START+SAMPLE -> STATUS busy; CAL -> CALIBRATEDONE; STOP idles.
+       (STATUS.BUSY means converting on silicon: set by SAMPLE, not START.
+       The original proof spun on busy after START alone, which only the
+       old model semantics satisfied; CODAL's ADC disable spins on
+       busy==0, which requires the converting-only meaning.) */
     ldr r0, =0x40007500
     movs r1, #1
     str r1, [r0]              /* ENABLE */
     ldr r0, =0x40007000
     movs r1, #1
     str r1, [r0]              /* START */
+    ldr r0, =0x40007004
+    movs r1, #1
+    str r1, [r0]              /* SAMPLE */
     ldr r0, =0x40007400
     bl spin_until_set         /* STATUS busy */
     ldr r0, =0x4000700C
