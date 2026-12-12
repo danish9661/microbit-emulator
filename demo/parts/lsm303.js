@@ -101,10 +101,19 @@ export class LSM303 {
   // NOTE: this pointer+length shape only fits SHORT queries (UIPM ≤ 12 B,
   // config/geometry). Full transact frames (READ/WRITE/ERASE with BE32
   // addr+len headers) flow through poll()'s take/complete path below.
-  sample(addr, reg, len) {
+  sample(addr, reg, len, anticipated = false) {
     addr = normAddr(addr);
-    if (addr === ACCEL && reg >= 0x28 && reg <= 0x2D) { this.accelUnread = false; this.drdySyncPin(); }
-    if (addr === MAG && reg >= 0x68 && reg <= 0x6D) { this.magUnread = false; this.drdySyncPin(); }
+    // Byte-path anticipation (poll() pointer-set lookahead) keeps the
+    // legacy clear-on-OUT-start: the guest may consume only the STATUS
+    // byte of the anticipated frame, so its DRDY must not drop early.
+    // Actual reads (EASYDMA path / direct calls) clear after generation
+    // whenever the read range covers OUT regs — including bursts that
+    // start at STATUS (0x27/0x67), whose STATUS byte still reports the
+    // pre-read ready state, per silicon clear-on-data-read semantics.
+    if (anticipated) {
+      if (addr === ACCEL && reg >= 0x28 && reg <= 0x2D) { this.accelUnread = false; this.drdySyncPin(); }
+      if (addr === MAG && reg >= 0x68 && reg <= 0x6D) { this.magUnread = false; this.drdySyncPin(); }
+    }
     if (addr === 0x70) {
       const r = this.kl27.byteResponse([0x10, reg & 0xFF]);
       while (r.length < len) r.push(0);
@@ -152,6 +161,12 @@ export class LSM303 {
         out.push(vals[(r - 0x68) % 6] ?? 0);
       } else if (key in this.regs) out.push(this.regs[key]);
       else out.push(0);
+    }
+    if (!anticipated) {
+      const r0 = reg & 0x7F, r1 = r0 + len - 1;
+      const covers = (lo, hi) => r0 <= hi && r1 >= lo;
+      if (addr === ACCEL && covers(0x28, 0x2D)) { this.accelUnread = false; this.drdySyncPin(); }
+      if (addr === MAG && covers(0x68, 0x6D)) { this.magUnread = false; this.drdySyncPin(); }
     }
     return out;
   }
@@ -257,7 +272,7 @@ export class LSM303 {
         // repeated START. (Only staleness source: a pointer-set that is
         // never read; firmware always reads what it points at.)
         if (buf.length === 1) {
-          w.i2c_push_rx(P, this.sample(addr, buf[0] & 0x7F, 8));
+          w.i2c_push_rx(P, this.sample(addr, buf[0] & 0x7F, 8, true));
         }
       }
       buf = [];

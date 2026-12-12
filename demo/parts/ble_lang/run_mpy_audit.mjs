@@ -2,8 +2,8 @@
 // Boots the stock MP hex (bench recipe) and exercises, via the live REPL:
 // display (show/clear/pixel), buttons A/B, accelerometer values + gestures
 // (tilt/freefall pass; shake = evidenced XFAIL, see below), compass
-// (heading() never returns under static/rotating/spherical field — guest
-// CODAL calibration loop — evidenced XFAIL), temperature tracking, pins
+// (heading() completes under a 25-cell dwell calibration drive — a
+// static/constant-tilt field can never finish the CODAL loop), temperature tracking, pins
 // (digital + analog with CODAL warm-up read), radio on/send, sleep timing,
 // audio/speaker + microphone module presence/behaviour, and precise
 // module-absence evidence (music/bluetooth/neopixel imports).
@@ -314,13 +314,38 @@ for (const mn of ["bluetooth"]) {
   const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
   cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
 }
-// --- compass (XFAIL, probed last: heading() blocks in the guest CODAL
-// calibration loop under static, planar-rotating and spherical-rotating
-// mag fields — 12s virtual each in probes — so nothing after it can run) ---
+// --- compass (probed last: heading() enters the CODAL calibration loop,
+// which exits only after the accelerometer tilt cursor visits ALL 25
+// display cells (bucket thresholds +-200/+-680 mg on getX/getY; exit
+// r7>24). A static field or constant-tilt planar rotation can never
+// complete it (planar reaches only the 16 ring cells) — dwell-drive
+// each cell's bucket centre in turn with a sphere-spread mag field. ---
 {
-  lsm.setAccel({ x: 0, y: 0, z: 1000 }); lsm.setMag({ x: 200, y: 0, z: 400 }); pumps(3000);
-  const r = execRepl("print('HDG', compass.heading())", 6000);
-  cell("compass heading() returns", r.complete && /HDG \d+/.test(r.out), r.complete ? grab(r.out, /HDG.*/) : "no return within 6000 pumps (1.9s virtual) — guest calibration loop", true);
+  const bucketMg = [-900, -440, 0, 440, 900];
+  const startLog = LOG.length;
+  send("exec('print(\\'HDG\\', compass.heading())')\r");
+  let hdgDone = false;
+  for (let k = 0; k < 90000 && !hdgDone; k++) {
+    const cellIdx = Math.floor(k / 2000) % 25;
+    const bx = cellIdx % 5, by = Math.floor(cellIdx / 5);
+    const phi = Math.acos(1 - 2 * (cellIdx + 0.5) / 25), th = cellIdx * 2.399963;
+    lsm.setAccel({ x: bucketMg[bx], y: -bucketMg[by], z: 500 });
+    lsm.setMag({ x: Math.round(350 * Math.sin(phi) * Math.cos(th)), y: Math.round(350 * Math.sin(phi) * Math.sin(th)), z: Math.round(350 * Math.cos(phi)) });
+    pump();
+    if (LOG.slice(startLog).includes("\r\nHDG ")) hdgDone = true;
+  }
+  pumps(8000, () => (LOG.slice(startLog).match(/>>> /g) || []).length >= 1 && !uartOut.length);
+  cell("compass heading() returns after dwell calibration", hdgDone && /HDG \d+/.test(LOG.slice(startLog)), grab(LOG.slice(startLog), /HDG.*/) + ` vtMs~${Math.round(vt / 64000)}`);
+  if (hdgDone) {
+    lsm.setAccel({ x: 0, y: 0, z: 1000 }); lsm.setMag({ x: 300, y: 0, z: 400 }); pumps(6000);
+    let r = execRepl("print('HDG2', compass.heading())", 20000);
+    const h2 = (r.out.match(/HDG2 (\d+)/) || [])[1];
+    lsm.setMag({ x: 0, y: 300, z: 400 }); pumps(6000);
+    r = execRepl("print('HDG3', compass.heading())", 20000);
+    const h3 = (r.out.match(/HDG3 (\d+)/) || [])[1];
+    const delta = h2 !== undefined && h3 !== undefined ? Math.abs(+h3 - +h2) : -1;
+    cell("compass HDG2/HDG3 differ ~90deg on x/y field swap", delta >= 80 && delta <= 100, `HDG2=${h2} HDG3=${h3} delta=${delta}`);
+  }
 }
 cell("fault-free", cpu.fault_pc() === 0xffffffff, `fault=${cpu.fault_pc().toString(16)}`);
 Date.now = realNow;
