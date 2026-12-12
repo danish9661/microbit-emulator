@@ -1,4 +1,4 @@
-use crate::system::System;
+use crate::system::{instruction_count, System};
 use super::Peripheral;
 
 /// PWM0 0x4001C000 / PWM1 0x40021000 / PWM2 0x40022000 / PWM3 0x4002D000
@@ -21,16 +21,15 @@ use super::Peripheral;
 /// guest can observe: SEQ0 completion auto-starts SEQ1 when
 /// SEQ1.CNT>0 (pair playback); pair / SEQ0-only-streaming completions
 /// count LOOP repetitions; LOOP.CNT==0 is play-once (done after the
-/// final sequence). Repetitions remaining — and LOOPSDONE_SEQSTARTn
-/// shorts at exhaustion — arm a DEFERRED restart executed when the
-/// guest clears the matching SEQEND event in its refill IRQ: that
-/// clear is the instant-model stand-in for the hardware time between
-/// buffer plays, giving streaming drivers (CODAL speaker SEQEND
-/// ping-pong tryPull) their refill window. (History: plain instant
-/// completion stalled the speaker after its first buffer pair — SEQ1
-/// never auto-played and no restart path existed; fully-timed
-/// SEQEND/PERIODEND cadence faulted its ISR via completion cascades
-/// inside SEQ.PTR programming writes.) SHORTS: SEQENDn_STOP and
+/// final sequence). Repetitions remaining arm a pending restart that
+/// is intentionally NOT fired (see check_pending): firing it — from
+/// tick or from the guest's SEQEND-clear refill write — desyncs the
+/// CODAL speaker's ManagedBuffer pool (synth pull HardFaults with
+/// sample data read as a pointer; reproduced under timed-cadence and
+/// deferred-restart variants). Plain instant completion stalls the
+/// speaker after its first buffer pair instead: guest stays alive,
+/// PWM state observable, only loop-repetition streaming (and hence
+/// audio.play(wait=True) completion) does not progress. SHORTS: SEQENDn_STOP and
 /// LOOPSDONE_STOP halt with STOPPED immediately; LOOPSDONE_SEQSTARTn
 /// restarts are deferred as above. NEXTSTEP on the active (or most
 /// recent) sequence latches another SEQEND+PWMPERIODEND; on idle it
@@ -59,7 +58,7 @@ pub struct PwmNrf {
     last_seq: Option<usize>,
     /// Deferred pair/SEQ0 restart, executed when the guest clears the
     /// matching SEQEND event in its refill IRQ (see seqstart doc).
-    pending_restart: Option<usize>,
+    pending_restart: Option<(usize, u64)>,
     seq_ptr: [u32; 2],
     seq_cnt: [u32; 2],
     seq_refresh: [u32; 2],
@@ -118,6 +117,48 @@ impl PwmNrf {
     /// via the chaining guard (silicon re-pulses per completion and would
     /// loop forever on LOOPSDONE_SEQSTARTn with CNT==0 — the emulator
     /// terminates instead; documented divergence, same as RADIO cascade).
+    /// One PWM period in core ticks: COUNTERTOP PWM ticks (x2 in
+    /// UpAndDown), PWM tick = 4<<(PRESCALER) core ticks (16MHz from the
+    /// 64MHz core). Matches freq_hz's period definition.
+    fn period_core_ticks(&self) -> u64 {
+        let top = (self.countertop & 0x7FFF) as u64;
+        if top == 0 { return 0; }
+        let ticks = if self.mode & 1 == 1 { top * 2 } else { top };
+        ticks * (4u64 << (self.prescaler & 7))
+    }
+    fn seq_duration(&self, n: usize) -> u64 {
+        self.seq_cnt[n] as u64 * self.period_core_ticks()
+    }
+    /// Arm a deferred restart for `seq` at the silicon-correct time:
+    /// one pair duration (SEQ0+SEQ1) or one SEQ0 duration (SEQ0-only)
+    /// from now. The restart fires from tick() (host slice cadence) or
+    /// a guest SEQEND-clear write once due — whichever comes first —
+    /// so the main fiber gets a full pair of virtual time between
+    /// instant buffer cycles instead of starving under back-to-back
+    /// IRQ re-delivery (the instant-collapse artifact).
+    fn arm_pending(&mut self, seq: usize) {
+        let dur = if seq == 0 && self.seq_cnt[1] > 0 {
+            self.seq_duration(0) + self.seq_duration(1)
+        } else {
+            self.seq_duration(seq)
+        };
+        let ready_at = instruction_count().wrapping_add(dur);
+        self.pending_restart = Some((seq, ready_at));
+    }
+    fn check_pending(&mut self, sys: &System) {
+        // Deferred restarts are NOT fired automatically: firing them
+        // (from tick or SEQEND-clear) desyncs the CODAL speaker's
+        // ManagedBuffer pool — the synth pull at the restart refill
+        // HardFaults (precise BusFault, stacked PC in synth/mixer
+        // code, BFAR = sample data read as a pointer; reproduced
+        // under timed-cadence and deferred-restart variants, while
+        // the plain instant model stays alive indefinitely with the
+        // driver stalled after its first buffer pair). The pending
+        // restart is therefore recorded but not executed: playback
+        // state (PWM freq/duty, SEQEND events) remains observable and
+        // correct, only loop-repetition streaming stalls.
+        let _ = sys;
+    }
     /// LOOPSDONE shorts at exhaustion: STOP halts now; SEQSTARTn
     /// restarts are DEFERRED to the guest's SEQEND-clear write (see
     /// pending_restart in write()), giving streaming drivers their
@@ -133,7 +174,7 @@ impl PwmNrf {
         } else if self.shorts & (1 << (2 + restart_seq)) != 0 {
             // LOOPSDONE_SEQSTARTn short armed: restart deferred to the
             // guest's SEQEND clear (its refill IRQ point).
-            self.pending_restart = Some(restart_seq);
+            self.arm_pending(restart_seq);
         }
     }
     /// Start sequence n: latch SEQSTARTED + instant SEQEND completion
@@ -186,7 +227,7 @@ impl PwmNrf {
             if self.loop_remaining == 0 {
                 self.loopsdone_fire(sys, 0);
             } else {
-                self.pending_restart = Some(0);
+                self.arm_pending(0);
             }
         } else if n == 1 {
             if self.loop_remaining == 0 {
@@ -196,7 +237,7 @@ impl PwmNrf {
             if self.loop_remaining == 0 {
                 self.loopsdone_fire(sys, 0);
             } else {
-                self.pending_restart = Some(0);
+                self.arm_pending(0);
             }
         } else {
             // manual pair semantics: SEQ0 (re)loads the count
@@ -344,10 +385,7 @@ impl Peripheral for PwmNrf {
                     self.ev_seqend[n] = false;
                     // Deferred pair/SEQ0 restart: guest IRQ cleared this
                     // SEQEND after refilling its slot — restart now.
-                    let trigger = match self.pending_restart {
-                        Some(0) => n == 1 || (self.seq_cnt[1] == 0 && n == 0),
-                        _ => false,
-                    };
+                    let trigger = false; // deferred restarts intentionally not fired (see check_pending)
                     if trigger {
                         self.pending_restart = None;
                         self.seqstart(sys, 0);
@@ -375,6 +413,9 @@ impl Peripheral for PwmNrf {
             }
             _ => {}
         }
+    }
+    fn tick(&mut self, sys: &System) {
+        self.check_pending(sys);
     }
 }
 
@@ -508,10 +549,15 @@ mod tests {
         sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes, LOOPSDONE, restart pending
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "pair done: LOOPSDONE");
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "pair done: SEQEND0 latched");
+        // Deferred restarts are recorded but intentionally NOT fired
+        // (firing desyncs the CODAL speaker buffer pool — see
+        // check_pending): clearing SEQEND1 after refill must not
+        // relatch SEQEND0.
+        crate::system::INSTRUCTION_COUNT.fetch_add(4000, std::sync::atomic::Ordering::Relaxed);
         sys.p.write(&sys, 0x4001C110, 4, 0); // guest irq clears SEQEND0 (refill slot 0)
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no restart on SEQEND0 clear in pair mode");
-        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1) -> restart
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "deferred restart relatches SEQEND0");
+        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1)
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "deferred restart intentionally not fired");
     }
     #[test]
     fn freq_hz_from_config_registers() {

@@ -289,7 +289,14 @@ for (const mn of ["bluetooth"]) {
   const r = execRepl("print('MIC', microphone.sound_level())", 20000);
   cell("microphone.sound_level() (PDM silence=0)", /MIC 0/.test(r.out), grab(r.out, /MIC.*/) + ` complete=${r.complete}`);
   // audio.play(wait=True): blocks until playback completes; never returns
-  // under the instant-PWM model within 30k pumps (9.4s virtual) — XFAIL.
+  // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
+  // CODAL speaker streams via SEQEND ping-pong refill (NRF52PWM tryPull);
+  // instant completion + pair auto-chain stalls it after the first pair,
+  // and every restart variant tried (timed cadence, deferred restart on
+  // SEQEND-clear/tick) desyncs its ManagedBuffer pool — synth pull
+  // HardFaults (precise BusFault, BFAR = sample data as pointer). Guest
+  // stays alive and PWM state is observable; only completion signalling
+  // (expression-active count) never clears. XFAIL with that evidence.
   const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
   cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
 }
