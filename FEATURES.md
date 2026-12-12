@@ -54,7 +54,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## CPU and clocks
 
 - **CPU**: Cortex-M4F with FPU, MPU, NVIC, SysTick and DWT cycle counter. One instruction-count clock (`INSTRUCTION_COUNT`); virtual time = count / 64 MHz. No second clock anywhere (peripheral models derive from the same count).
-- **Timing accuracy (pace gate)**: RTC runs at the exact rational rate (1 LF tick = 15625/8 core ticks); TIMER prescaler remainders carry; the SysTick IRQ preserves sub-period remainders. Standalone Node harness (`demo/parts/ble_lang/run_pace.mjs`, wall-paced host budgets): **60 s at 1× — slope error 0.086%, final error 0.425%; 60 s at 2× — slope error 0.042%, final error 0.172%** (guest `running_time()` vs wall; guest-tick vs instruction-count agreement 0.003–0.006%). Gate: <1% at both speeds over 60 s. At 10 s the same method gives slope errors ≤0.16% (endpoint error is dominated by a ~200 ms start transient).
+- **Timing accuracy (pace gate)**: RTC runs at the exact rational rate (1 LF tick = 15625/8 core ticks); TIMER prescaler remainders carry; the SysTick IRQ preserves sub-period remainders. Standalone Node harness (`demo/parts/ble_lang/run_pace.mjs`, wall-paced host budgets): **60 s at 1× — slope error 0.001–0.086%, final error 0.009–0.425%; 60 s at 2× — slope error 0.002–0.042%, final error 0.03–0.172%** (two clean-load measurement runs, guest `running_time()` vs wall; guest-tick vs instruction-count agreement 0.002–0.006%). Gate: <1% at both speeds over 60 s — **PASS**. At 10 s the same method gives slope errors ≤0.33% (endpoint error dominated by a ~200 ms start transient under load).
 - **Sleep**: WFI stops the core; hosts fast-forward with `tick_n` (owner bench pump). `sleep()`/`pause()` timing is instruction-counted, so stepping fewer instructions runs the board slower, never wrong.
 
 ## LED matrix display
@@ -77,7 +77,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## Compass
 
 - Magnetometer data path works (registers, raw samples). `compass.heading()` enters the CODAL calibration game (`MicroBitCompassCalibrator`: 11 s "DRAW A CIRCLE" scroll, then accelerometer-tilt cursor must visit 12 perimeter points, ≥1 sample each).
-- ⏳ **Calibration does not complete** under rotating accel+mag drive (125 s virtual, 10 s/rev rotation, fault-free, calibration display active): the loop never exits. Remaining hypotheses: cursor samples alias against the 110 ms loop period at the drive cadence, or `getSample(RAW)` mag reads stall on the shared DRDY pin after accel consumption. MakeCode `input.compassHeading()` path is the next probe (Phase 2 matrix).
+- ⏳ **Calibration does not complete** under rotating accel+mag drive (125 s virtual, 10 s/rev rotation, fault-free, calibration display active): the loop never exits. Mag-read counters prove the data path now flows (34 mag reads at heading start — previously 2, starved by accel consuming the shared DRDY pin; both-read DRDY model fixed delivery) but reads then stop entirely while accel sampling continues (2442 reads) and the guest idle-spins in RAM: heading() is stuck before the sampling loop (entry path, not cursor visitation). Next step: stacked-return trace at the spin site to identify the exact wait. MakeCode `input.compassHeading()` path is the cross-check probe.
 
 ## Temperature
 
@@ -121,7 +121,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## USB
 
 - USBD device model with EP0 SETUP injection, EPIN/EPOUT/ISO DMA pumps, SOF/RESET/USBEVENT signalling. Owner firmware proofs (`usbdev`, `usbep`) pass in the cargo suite.
-- ⏳ CircuitPython boot reaches `Serial console setup` then deliberately resets/halts before enabling USBD (both direct-app and MBR→SD chain boots; SYSRESET-request spin at `0x2900a`, supervisor halt loop at `0x43702`): no EP transfers are staged and USBD.ENABLE never sets, so host enumeration never starts. Host-side enumeration probe (descriptor relay, SET_ADDRESS, SET_CONFIGURATION, CDC line state, REPL bytes over CDC EP) is written (`probe_cp2.mjs`, SYSRESET-aware) — next debug step is tracing the reset caller (SD-enable SVC handling / QSPI custom-instruction JEDEC for filesystem mount are the prime suspects; the engine QSPI model has no CINSTRCONF custom-instruction path yet).
+- ⏳ CircuitPython boot reaches `Serial console setup` then deliberately resets/halts before enabling USBD (both direct-app and MBR→SD chain boots; SYSRESET-request spin at `0x2900a`, supervisor halt loop at `0x43702`): no EP transfers are staged and USBD.ENABLE never sets, so host enumeration never starts. GPREGRET POR=0 fix + host-side GPREGRET-clear on reset (emulating the missing DFU bootloader) did **not** cure it: resets fire at vt≈0–2 s from boot-path DFU-entry sequences (NVMC/UICR writes then SYSRESET at `0x28e40`/`0x4524a`/`0x436e6` call sites). Host-side enumeration probe (descriptor relay, SET_ADDRESS, SET_CONFIGURATION, CDC line state, REPL bytes over CDC EP) is written (`probe_cp2.mjs`, SYSRESET-aware) but the guest never reaches enumeration. Remaining suspects: SD-enable SVC handling and QSPI custom-instruction JEDEC for filesystem mount (the engine QSPI model has no CINSTRCONF path yet).
 
 ## Power and clocks
 
