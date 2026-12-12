@@ -301,10 +301,12 @@ for (const mn of ["bluetooth"]) {
   cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
 }
 {
-  // pin1 analog after pin0 analog: guest CODAL channel switch hangs in
-  // probes (isolated pin1 works and reads the shared CH0 DMA source).
+  // pin1 analog after pin0 analog: CODAL ADC disable spins on SAADC
+  // STATUS.BUSY==0 before STOP. Fixed by BUSY=converting semantics in
+  // saadc_nrf (busy set by SAMPLE, retrigger-while-pending ignored):
+  // probe_pinsw shows AN1 completing (shared DMA source value 128).
   const r = execRepl("pin1.read_analog()\nsleep(200)\nprint('AN1', pin1.read_analog())", 12000);
-  cell("pin1 analog after pin0 (channel switch)", r.complete && /AN1 \d+/.test(r.out), grab(r.out, /AN1.*/) || "incomplete (guest hangs on channel switch)", true);
+  cell("pin1 analog after pin0 (channel switch)", r.complete && /AN1 128/.test(r.out), grab(r.out, /AN1.*/) || "incomplete");
 }
 // --- compass (XFAIL, probed last: heading() blocks in the guest CODAL
 // calibration loop under static, planar-rotating and spherical-rotating
