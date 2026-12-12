@@ -292,8 +292,24 @@ impl Peripheral for QspiNrf {
         match offset {
             0x000 => self.ev_ready = false, // ACTIVATE
             0x004 => {
-                // READSTART: stage unless nothing to move.
+                // READSTART: stage unless nothing to move. Long custom
+                // instructions (CINSTRCONF.LFEN, from nrfx_qspi_lfm xfers
+                // e.g. SFDP reads): flash address from CINSTRDAT0[0..2],
+                // length from CINSTRDATACNT, data via READ.DST EasyDMA —
+                // staged through the same take_read host pump.
                 self.ev_ready = false;
+                if self.cinstrconf & (1 << 25) != 0 {
+                    self.read_src = ((self.cinstrdat0 & 0xFF) << 16)
+                        | (((self.cinstrdat0 >> 8) & 0xFF) << 8)
+                        | ((self.cinstrdat0 >> 16) & 0xFF);
+                    self.read_cnt = self.cinstrdatacnt & 0x1FF;
+                    self.read_pending = self.read_cnt > 0;
+                    if !self.read_pending {
+                        self.ev_ready = true;
+                        self.fire(sys);
+                    }
+                    return;
+                }
                 self.read_pending = self.read_cnt > 0;
                 if !self.read_pending {
                     self.ev_ready = true;
@@ -302,6 +318,18 @@ impl Peripheral for QspiNrf {
             }
             0x008 => {
                 self.ev_ready = false;
+                if self.cinstrconf & (1 << 25) != 0 {
+                    self.write_dst = ((self.cinstrdat0 & 0xFF) << 16)
+                        | (((self.cinstrdat0 >> 8) & 0xFF) << 8)
+                        | ((self.cinstrdat0 >> 16) & 0xFF);
+                    self.write_cnt = self.cinstrdatacnt & 0x1FF;
+                    self.write_pending = self.write_cnt > 0;
+                    if !self.write_pending {
+                        self.ev_ready = true;
+                        self.fire(sys);
+                    }
+                    return;
+                }
                 self.write_pending = self.write_cnt > 0;
                 if !self.write_pending {
                     self.ev_ready = true;
@@ -335,7 +363,16 @@ impl Peripheral for QspiNrf {
             0x568 => self.cinstrdat1 = value,
             0x578 => self.cinstrdatacnt = value & 0x1FF,
             0x560 => {
+                let was_long = self.cinstrconf & (1 << 25) != 0;
                 self.cinstrconf = value;
+                // Long-transfer finalize (LFEN|LFSTOP): the EasyDMA leg
+                // already staged/completed via READSTART/WRITESTART;
+                // signal READY for the guest's continue() poll.
+                if was_long && value & (1 << 24) != 0 {
+                    self.ev_ready = true;
+                    self.fire(sys);
+                    return;
+                }
                 // Short custom instruction (LFEN=0): executes on CINSTRCONF
                 // write (nrfx_qspi_cinstr_xfer: set DAT, clear READY, write
                 // CONF, poll READY). Data <=8 bytes via CINSTRDAT0/1.
