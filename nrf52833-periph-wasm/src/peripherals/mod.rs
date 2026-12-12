@@ -490,7 +490,7 @@ impl Peripherals {
         value >> (8 * byte_offset)
     }
 
-    pub fn write(&self, sys: &System, addr: u32, _size: u8, mut value: u32) {
+    pub fn write(&self, sys: &System, addr: u32, size: u8, mut value: u32) {
         // P134 forensics: guest re-arm + TX-event writes on UARTE0.
         // Reads flood the ring (JS PTR/AMT poll every pump + TIMER/TWIM
         // chatter), so only these addrs are traced.
@@ -516,7 +516,24 @@ impl Peripherals {
             return self.write(sys, addr, 1, v);
         }
         let (addr, byte_offset) = Self::align_addr_4(addr);
-        if byte_offset != 0 {
+        if (size == 1 || size == 2) && byte_offset as u32 + size as u32 <= 4 {
+            // Sub-word store: splice only the addressed byte lanes into
+            // the aligned word (silicon byte-enables preserve the
+            // neighbouring lanes). The old merge kept only lanes BELOW
+            // byte_offset (and none at offset 0), zeroing lanes above:
+            // the SoftDevice's NVIC_SetPriority(SWI1) byte store to
+            // IPR21 (0xE000E415) thereby cleared IPR22 (SWI2, set by the
+            // immediately preceding call), so CircuitPython's
+            // ble_stack_init IPR22 validator always failed -> error
+            // 0x2002 -> raise -> gc_alloc free-list reset loop.
+            // Measured Lane C: IPR22 0xc0 at vt2061ms/PC0x1377, then
+            // word 0x0000c000 at PC0x138b. Straddling accesses
+            // (offset+size > 4) keep the legacy shift path below.
+            let v = self.read(sys, addr, 4);
+            let shift = 8 * byte_offset as u32;
+            let lane_mask = ((1u32 << (8 * size as u32)) - 1) << shift;
+            value = (v & !lane_mask) | ((value << shift) & lane_mask);
+        } else if byte_offset != 0 {
             let v = self.read(sys, addr, 4);
             value = (value << 8 * byte_offset) | (v & (0xFFFF_FFFF >> (32 - 8 * byte_offset)));
         }
@@ -598,6 +615,24 @@ mod svd_tests {
         assert_eq!(sys.p.read(&sys, 0xE000E403, 1) & 0xFF, 0x04);
         assert_eq!(sys.p.read(&sys, 0xE000E402, 2) & 0xFFFF, 0x0403);
         assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x04030201);
+    }
+    #[test]
+    fn subword_writes_preserve_neighbor_bytes() {
+        // Silicon byte-enables preserve untouched lanes of the aligned
+        // word. Regression (Lane C, CircuitPython boot): SD enable sets
+        // SWI2 priority via byte store to IPR22 (0xE000E416 = 0xC0),
+        // then SWI1 via byte store to IPR21 (0xE000E415 = 0xC0); the old
+        // merge zeroed lanes at/above the access, clearing IPR22 again.
+        let sys = crate::system::test_dummy_system();
+        sys.p.write(&sys, 0xE000E400, 4, 0x04030201);
+        sys.p.write(&sys, 0xE000E402, 1, 0xC0); // IPR2 byte lane
+        assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x04C0_0201, "byte store preserves lanes 0,1,3");
+        sys.p.write(&sys, 0xE000E400, 2, 0xBEEF); // halfword lanes 0-1
+        assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x04C0_BEEF, "halfword store preserves lanes 2,3");
+        sys.p.write(&sys, 0xE000E401, 1, 0x11); // byte lane 1
+        assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x04C0_11EF, "mid byte store preserves lanes 0,2,3");
+        sys.p.write(&sys, 0xE000E402, 2, 0x1234); // halfword lanes 2-3
+        assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x1234_11EF, "upper halfword preserves lanes 0,1");
     }
     #[test]
     fn hardcoded_map_matches_svd_bases() {
