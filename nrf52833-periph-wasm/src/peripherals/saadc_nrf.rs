@@ -30,8 +30,13 @@ pub struct Saadc {
     ev_limith: [bool; 8],
     ev_limitl: [bool; 8],
     intenset: u32,
-    /// Conversion busy latch for STATUS (SVD 0x400): set by START,
-    /// cleared by STOP or by the RESULT completion.
+    /// Conversion busy latch for STATUS (SVD 0x400): set by SAMPLE
+    /// (a conversion is actually running), cleared by STOP or by the
+    /// RESULT completion. START alone only enables the SAADC — silicon
+    /// BUSY reads "converting", and CODAL's ADC disable path spins on
+    /// STATUS==0 before STOP: with busy set by START, an END handler
+    /// re-STARTing the next scan closed the not-busy window entirely
+    /// and the disable spin deadlocked (pin-switch hang).
     busy: bool,
     ch_pselp: [u32; 8],
     ch_pseln: [u32; 8],
@@ -172,7 +177,6 @@ impl Peripheral for Saadc {
         match offset {
             0x000 => {
                 self.ev_started = true;
-                self.busy = true;
                 self.latch_channel_results();
                 self.fire(sys, 1);
             }
@@ -182,15 +186,23 @@ impl Peripheral for Saadc {
                 // This runs on BOTH paths; the MAXCNT branch below still
                 // stages the fixed-bin EasyDMA transfer unchanged.
                 self.latch_channel_results();
+                self.busy = true;
                 if self.res_maxcnt > 0 {
-                    self.res_pending = true; // driver completes
-                    self.res_amount = 0;
-                    // Conversion takes real time: stage the offer only
-                    // after MAXCNT samples would really finish (see
-                    // res_ready_at). An instant offer inverts init order
-                    // (END before driver registration orphans the batch).
-                    self.res_ready_at = instruction_count()
-                        .wrapping_add(self.res_maxcnt as u64 * SAMPLE_COST_CYCLES);
+                    if !self.res_pending {
+                        // Retrigger while a transfer is already converting
+                        // is ignored on silicon (PPI TIMER->SAMPLE at a
+                        // higher rate must not push the completion
+                        // deadline out forever — the host completion
+                        // would starve).
+                        self.res_pending = true; // driver completes
+                        self.res_amount = 0;
+                        // Conversion takes real time: stage the offer only
+                        // after MAXCNT samples would really finish (see
+                        // res_ready_at). An instant offer inverts init order
+                        // (END before driver registration orphans the batch).
+                        self.res_ready_at = instruction_count()
+                            .wrapping_add(self.res_maxcnt as u64 * SAMPLE_COST_CYCLES);
+                    }
                 } else {
                     self.ev_end = true; self.ev_done = true;
                     self.busy = false;
@@ -544,15 +556,17 @@ mod tests {
     }
     #[test]
     fn status_busy_latch_and_inten_absolute() {
-        // STATUS (0x400) reads busy: set by START, cleared by STOP and
-        // by RESULT completion; INTEN (0x300) writes the enable word
+        // STATUS (0x400) reads busy: set by SAMPLE (converting), cleared
+        // by STOP and by RESULT completion; START alone does not set it
+        // (silicon BUSY=converting; CODAL ADC disable spins on it).
+        // INTEN (0x300) writes the enable word
         // absolutely (all bits 0-21 defined).
         let sys = test_dummy_system();
         assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "idle at reset");
         sys.p.write(&sys, 0x40007300, 4, 0xFFFF_FFFF);
         assert_eq!(sys.p.read(&sys, 0x40007300, 4), 0x3F_FFFF, "INTEN mask");
         sys.p.write(&sys, 0x40007000, 4, 1); // START
-        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 1, "busy after START");
+        assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "not busy after START alone");
         sys.p.write(&sys, 0x40007008, 4, 1); // STOP
         assert_eq!(sys.p.read(&sys, 0x40007400, 4), 0, "idle after STOP");
         sys.p.write(&sys, 0x4000762C, 4, 0x20002000);
