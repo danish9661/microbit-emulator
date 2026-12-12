@@ -47,9 +47,9 @@ by `0ca904b`) and `wt-microbit-eng-c` (`test/microbit-cpboot`, tip
 
 - **Frontend md** (`068a345a`, pushed by main): contains FE mirror of pkg
   `fc7e2f79…` (pace fixes) via `22b2f9a2`, ff-merged by main. Engine pkg
-  **`ee10d9ea…`** (2026-12-12 multi-lane session: compass dwell, pin-switch
-  PPI pulse, CP boot fixes) is mirrored in `wt-microbit` @`4cb612de`
-  (unit pin 4/4 PASS) — **not yet merged to md**; md merge is main's step.
+  **`968470e0…`** (2026-12-13: CPU tail-chain rule, PWM recorded-only
+  restart, FEATURES completeness) is mirrored in `wt-microbit`
+  (unit pin updated; refresh commit noted below) — **not yet merged to md**; md merge is main's step.
 - **Engine branch** pushed to origin `test/microbit-engine` @`0e9b837`.
   **Master merge deferred**: the owner main clone
   (`~/Documents/microbit-v2`, branch `master`) carries uncommitted owner WIP
