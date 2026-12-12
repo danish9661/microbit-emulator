@@ -21,6 +21,14 @@ pub struct TimerNrf {
     counter: u32,
     cc: [u32; 6],
     ev_compare: [bool; 6],
+    /// Monotonic count of compare matches per channel. Silicon PPI
+    /// triggers on the match *pulse*, not on the sticky
+    /// EVENTS_COMPARE latch (firmware never clears the latch in
+    /// periodic CLEAR-short operation — CODAL's ADC scan relies on
+    /// TIMER2 COMPARE0 -> SAADC SAMPLE firing every period). PPI
+    /// dispatch reads this counter (see ppi_nrf) so a latched-high
+    /// event register still refires once per match.
+    compare_pulses: [u64; 6],
     prescaler: u32,
     bitmode: u32,
     mode: u32,
@@ -46,7 +54,7 @@ impl TimerNrf {
         };
         Some(Box::new(Self {
             irq, running: false, counter: 0, cc: [0; 6],
-            ev_compare: [false; 6], prescaler: 0, bitmode: 3, mode: 0,
+            ev_compare: [false; 6], compare_pulses: [0; 6], prescaler: 0, bitmode: 3, mode: 0,
             intenset: 0, shorts: 0, last_tick: instruction_count(), frac: 0,
         }))
     }
@@ -61,6 +69,7 @@ impl TimerNrf {
         for i in 0..6 {
             if self.counter == (self.cc[i] & mask) {
                 self.ev_compare[i] = true;
+                self.compare_pulses[i] = self.compare_pulses[i].wrapping_add(1);
                 if self.intenset & (1 << (16 + i)) != 0 {
                     sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
                 }
@@ -156,6 +165,34 @@ impl Peripheral for TimerNrf {
     fn tick(&mut self, sys: &System) { self.advance(sys); }
 }
 
+/// Current compare-match pulse count for TIMER at `base`, channel `ch`
+/// (advances the timer to now first). PPI dispatch uses this instead of
+/// the sticky EVENTS_COMPARE latch: silicon triggers the task on each
+/// match pulse, and periodic CLEAR-short firmware (CODAL ADC scan:
+/// TIMER2 COMPARE0 -> SAADC SAMPLE) never clears the latch, so a
+/// level-edge read of the register fires exactly once and the scan
+/// stalls after its first batch (measured: 1 take total, stale/zero
+/// analog values depending on ping-pong parity).
+pub fn compare_pulse_count(sys: &System, base: u32, ch: usize) -> Option<u64> {
+    if ch >= 6 {
+        return None;
+    }
+    for slot in &sys.p.peripherals {
+        if slot.start == base {
+            let mut b = match slot.peripheral.try_borrow_mut() {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            if let Some(t) = b.as_any_mut().downcast_mut::<TimerNrf>() {
+                t.advance(sys);
+                return Some(t.compare_pulses[ch]);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +259,33 @@ mod tests {
         crate::system::INSTRUCTION_COUNT.fetch_add(8_000_000, std::sync::atomic::Ordering::Relaxed);
         t.write(&sys, 0x040, 1);
         assert_eq!(t.read(&sys, 0x540), 2_000_002, "coarse advance loses nothing");
+    }
+    #[test]
+    fn compare_pulse_count_tracks_every_match() {
+        // The pulse counter is what PPI dispatch consumes (sticky
+        // EVENTS_COMPARE alone fires once per set). With CLEAR short
+        // the counter wraps every CC0 ticks and pulses accumulate;
+        // the register latch itself stays set until firmware clears.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut t = TimerNrf::new("TIMER0").unwrap();
+        t.write(&sys, 0x510, 0);
+        t.write(&sys, 0x508, 3);
+        t.write(&sys, 0x540, 2); // CC0=2
+        t.write(&sys, 0x200, 1); // SHORTS COMPARE0_CLEAR
+        t.write(&sys, 0x000, 1); // START
+        let pulses = |t: &mut Box<dyn Peripheral>| {
+            t.as_any_mut().downcast_mut::<TimerNrf>().unwrap().compare_pulses[0]
+        };
+        crate::system::INSTRUCTION_COUNT.fetch_add(48, std::sync::atomic::Ordering::Relaxed);
+        t.tick(&sys); // 12 timer ticks = 6 matches
+        assert_eq!(pulses(&mut t), 6);
+        assert_eq!(t.read(&sys, 0x140), 1, "latch sticky until firmware clears");
+        t.write(&sys, 0x140, 0);
+        assert_eq!(t.read(&sys, 0x140), 0, "clear by write-0");
+        crate::system::INSTRUCTION_COUNT.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+        t.tick(&sys);
+        assert_eq!(pulses(&mut t), 7, "pulses keep counting across latch clears");
     }
     #[test]
     fn count_task_counter_mode_and_stop_short() {
