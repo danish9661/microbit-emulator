@@ -100,7 +100,12 @@ impl Default for ClockPower {
                events_sleepexit: false, events_usbdetected: false,
                events_usbremoved: false, events_usbpwrrdy: false,
                hfclk_running: true, lfclk_running: true, lfclksrc: 0,
-               intenset: 0, gpregret: 0xFF, gpregret2: 0xFF,
+               // GPREGRET/2 reset to 0x00 on POR (survive soft reset only).
+               // 0xFF here made CircuitPython's DFU cold-boot gate
+               // (GPREGRET magic check) read "DFU requested" on every
+               // boot: guest wrote DFU magic to UICR, SYSRESET-looped
+               // forever before USB init (probe_cp2 traces).
+               intenset: 0, gpregret: 0, gpregret2: 0,
                dcdcen: 0, pofcon: 0, hfxodebounce: 0, lfxodebounce: 0,
                ctiv: 0, traceconfig: 0, constlat: false,
                ram_power: [true; 9],
@@ -449,7 +454,11 @@ mod tests {
         crate::system::is_watchdog_reset_requested();
         sys.p.write(&sys, 0x40000400, 4, 1 << 2);
         assert_eq!(sys.p.read(&sys, 0x40000400, 4) & (1 << 2), 0, "cleared");
-        // GPREGRET retention storage.
+        // GPREGRET retention storage (POR reset value 0x00 — a 0xFF
+        // reset value makes DFU-bootloader cold-boot gates (CircuitPython)
+        // see a DFU request on every boot and SYSRESET-loop forever).
+        assert_eq!(sys.p.read(&sys, 0x4000051C, 4), 0, "GPREGRET POR reset value");
+        assert_eq!(sys.p.read(&sys, 0x40000520, 4), 0, "GPREGRET2 POR reset value");
         sys.p.write(&sys, 0x4000051C, 4, 0xAB);
         assert_eq!(sys.p.read(&sys, 0x4000051C, 4), 0xAB);
     }
