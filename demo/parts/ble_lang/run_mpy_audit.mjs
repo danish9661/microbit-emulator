@@ -295,6 +295,12 @@ for (const mn of ["bluetooth"]) {
   // probe_pinsw shows AN1 completing (shared DMA source value 128).
   const r = execRepl("pin1.read_analog()\nsleep(200)\nprint('AN1', pin1.read_analog())", 12000);
   cell("pin1 analog after pin0 (channel switch)", r.complete && /AN1 128/.test(r.out), grab(r.out, /AN1.*/) || "incomplete");
+  if (!r.complete) {
+    try {
+      const R = (a) => wasm.periph_read(a, 4) >>> 0;
+      console.log(`PIN1DUMP EN=${R(0x40007500)} STATUS=${R(0x40007400)} evEND=${R(0x40007104)} evSTOPPED=${R(0x40007114)} PTR=0x${R(0x4000762c).toString(16)} MAX=${R(0x40007630)} AMT=${R(0x40007634)} PSELP0=0x${R(0x40007510).toString(16)} PSELP1=0x${R(0x40007520).toString(16)} PSELN0=0x${R(0x40007514).toString(16)} INTEN=0x${R(0x40007300).toString(16)} PPI_CHEN=0x${R(0x4001f500).toString(16)} pc=0x${cpu.get_pc().toString(16)}`);
+    } catch (e) { console.log("PIN1DUMP err", String(e)); }
+  }
 }
   // audio.play(wait=True): blocks until playback completes; never returns
   // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
