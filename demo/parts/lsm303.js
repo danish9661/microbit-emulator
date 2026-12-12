@@ -103,7 +103,8 @@ export class LSM303 {
   // addr+len headers) flow through poll()'s take/complete path below.
   sample(addr, reg, len) {
     addr = normAddr(addr);
-    if (addr === ACCEL && reg >= 0x28 && reg <= 0x2D) this.drdyConsume();
+    if (addr === ACCEL && reg >= 0x28 && reg <= 0x2D) { this.accelUnread = false; this.drdySyncPin(); }
+    if (addr === MAG && reg >= 0x68 && reg <= 0x6D) { this.magUnread = false; this.drdySyncPin(); }
     if (addr === 0x70) {
       const r = this.kl27.byteResponse([0x10, reg & 0xFF]);
       while (r.length < len) r.push(0);
@@ -134,8 +135,8 @@ export class LSM303 {
       const key = addr * 256 + r;
       if (addr === ACCEL && r === 0x0F) out.push(0x33);
       else if (addr === MAG && (r === 0x0F || r === 0x4F)) out.push(0x40);
-      else if (addr === ACCEL && r === 0x27) out.push(0x0F); // ZYXDA+...
-      else if (addr === MAG && (r === 0x27 || r === 0x67)) out.push(0x08);
+      else if (addr === ACCEL && r === 0x27) out.push(this.accelUnread ? 0x0F : 0x00); // ZYXDA while unread
+      else if (addr === MAG && (r === 0x27 || r === 0x67)) out.push(this.magUnread ? 0x08 : 0x00);
       else if (addr === ACCEL && r >= 0x28 && r <= 0x2D) {
         // setAccel/liveAccel values are milli-g (guest units), but the
         // LSM303AGR register holds raw counts: CODAL's conversion is
@@ -163,20 +164,25 @@ export class LSM303 {
   // per window, which starved CODAL's gesture timers (shake zero-crossing
   // decay fires per update() call — crossings spaced one window apart
   // decayed before they could accumulate to the shake threshold).
+  drdySyncPin() {
+    if (typeof this.wasm.gpio_set_input === 'function') {
+      this.wasm.gpio_set_input(0, 25, !(this.accelUnread || this.magUnread));
+    }
+  }
   drdyUpdate() {
     const now = Date.now();
     if (this.nextSampleAt === undefined || this.nextSampleAt === null) this.nextSampleAt = now;
-    if (!this.drdyReady && now >= this.nextSampleAt) this.drdyReady = true;
-    if (typeof this.wasm.gpio_set_input === 'function') {
-      this.wasm.gpio_set_input(0, 25, !this.drdyReady);
+    if (now >= this.nextSampleAt) {
+      // Fresh sample pair ready: both axes unread (silicon DRDY stays
+      // asserted until the data is read; accel and mag share P0.25 on
+      // the micro:bit board via INT1/INT2 wired together).
+      this.accelUnread = true;
+      this.magUnread = true;
+      const odr = ((this.regs[ACCEL * 256 + 0x20] ?? 0x40) >> 4) & 0xF;
+      const periodMs = [0, 1000, 100, 40, 20, 10, 5, 2.5, 1][odr] ?? 20;
+      this.nextSampleAt = now + (periodMs || 20);
+      this.drdySyncPin();
     }
-  }
-  drdyConsume() {
-    if (!this.drdyReady) return;
-    this.drdyReady = false;
-    const odr = ((this.regs[ACCEL * 256 + 0x20] ?? 0x40) >> 4) & 0xF;
-    const periodMs = [0, 1000, 100, 40, 20, 10, 5, 2.5, 1][odr] ?? 20;
-    this.nextSampleAt = Date.now() + (periodMs || 20);
   }
 
   poll(cpu) {
