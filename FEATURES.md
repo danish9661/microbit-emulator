@@ -36,6 +36,9 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | Sleep / WFI + fast-forward | — | ✅ |
 | Watchdog | — | ✅ |
 | USB device | — | ✅ model (CP on V2 uses KL27 for USB; nRF USBD not enabled by CP firmware) |
+| KL27 interface MCU | — | ✅ host protocol model (UIPM/FLASH; see KL27 section) |
+| QSPI flash (64 Mbit) | — | ✅ indirect DMA + custom instructions · ⏳ XIP window |
+| I2S audio | — | ✅ DMA RX/TX (proof-tested) |
 
 <!-- chip-matrix:end -->
 
@@ -50,6 +53,11 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | micro:bit V1 | nRF51822 (Cortex-M0+) | Not targeted by this engine. |
 
 Every firmware start mimics silicon boot: MBR → SoftDevice (when present in the image) → application vector table, with UICR words installed. Stock images boot via the direct-app recipe used by the bench (`demo/index.html`): MBR parameters at `0x20000000`, reset to the app table at `0x1C000` (MicroPython/MakeCode) or `0x27000` (CircuitPython).
+
+## Pinout and power
+
+- Canonical pin map is `demo/parts/pins.js` (edge P0–P20 + internal assignments): rings/ADC P0/P1/P2, matrix cols P3/P4/P6/P7/P10 (shared edge pins), buttons P5/P11, SPI P13/P14/P15, external I2C P19 (SCL)/P20 (SDA), matrix rows P0.21/22/15/24/19 + cols P0.28/11/31, P1.5, P0.30. Internal: speaker P0.00, mic P0.05 + RUN_MIC P0.20, accel/mag bus TWIM1 (P0.08/P0.16), KL27 UART (P0.06/P1.08), logo touch P1.04. NFC antenna pins P0.09/P0.10 double as edge GPIO1/GPIO2 (NFCT PSEL routing, see NFC section).
+- Power: USB 5 V or 2×AAA (~3 V) via the board regulator; there is **no battery fuel-gauge hardware** on nRF52833 (supply inferred only via POWER.POFWARN thresholds, host-driven in this engine). V2.2 board revision differs electrically (LED drive/PMIC details); no firmware-visible SoC or peripheral difference is modelled — engine images are V2 firmware and the SoC target is nRF52833 throughout.
 
 ## CPU and clocks
 
@@ -90,12 +98,16 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 
 - Speaker on P0.00 via PWM1 (44 077 Hz sample-rate streaming in CODAL's NRF52PWM driver: SEQ0-only, LOOP.CNT=1, LOOPSDONE_SEQSTART0 short, SEQEND ping-pong refill in `tryPull`).
 - `audio.play(..., wait=False)` and `music.play(..., wait=False)` return and programme PWM (audit cells, `pwm_get_freq_hz` readback). `music` and `neopixel` modules exist in stock MicroPython v2.1.2 (proven by import cells); `bluetooth` does not (`ImportError`).
-- ⏳ **`audio.play(wait=True)` never returns** (30k pumps / 9.4 s virtual; melody is ~2 s). Root cause: expression completion requires the synthesizer to be drained by SEQEND refills at hardware cadence. Instant completion stalls the driver after its first pair (measured: handler tail-chains ~197 fills/1000 pumps, thread starved, synth timer never advances). A cadence-faithful timed model (PWM deadlines + SEQEND-clear refill gate + advance-on-event-read) was implemented and unit-proven (cargo PWM 8/8, periph2 firmware PASS) but reverted: live MicroPython still HardFaults on the **first** handler return — single-step captures show the handler frame/LR intact at `pop {pc}` (saved LR `0xFFFFFFE9`, stacked PC in the SD idle stub), yet exception-return unstacks a PendSV fiber frame (xPSR=0, PC = sample-buffer address) after tail-chaining to PendSV. That interaction lives in the CPU exception-return/tail-chain model (`src/cpu/`, owner-locked per AGENTS.md), not the PWM model. Shipped model remains instant+pair auto-chain (stalls safely, `wait=False` unaffected in isolation). Related pre-existing wedge: in full-audit order `audio.play(wait=False)` can wedge the guest heap free-list walk (`0x50310`, pc in synth memset) — reproduced identically on the baseline pkg, so the full audit currently cascades (26/33) while audit-minus-audio is 33/34; heap-walk diagnosis is open follow-up evidence.
+- ⏳ **`audio.play(wait=True)` never returns** (30k pumps / 9.4 s virtual; melody is ~2 s). Root cause: expression completion requires the synthesizer to be drained by SEQEND refills at hardware cadence. Instant completion stalls the driver after its first pair (measured: handler tail-chains ~197 fills/1000 pumps, thread starved, synth timer never advances). A cadence-faithful timed model (PWM deadlines + SEQEND-clear refill gate + advance-on-event-read) was implemented and unit-proven (cargo PWM 8/8, periph2 firmware PASS) but reverted: live MicroPython still HardFaults on the **first** handler return — single-step captures show the handler frame/LR intact at `pop {pc}` (saved LR `0xFFFFFFE9`, stacked PC in the SD idle stub), yet exception-return unstacks a PendSV fiber frame (xPSR=0, PC = sample-buffer address) after tail-chaining to PendSV. That interaction lives in the CPU exception-return/tail-chain model (`src/cpu/`, owner-locked per AGENTS.md), not the PWM model. Two follow-up fixes measured 2026-12-13 (working tree): (1) the tail-chain site was pinpointed — `exception_return` popped the exc-stack before selecting the chained exception, so execution priority read thread-level (256) and **any** pending exception (including lowest-priority PendSV) tail-chained onto the returning frame; fixed to compare pending group against the *returning* handler's group (silicon rule: chain only if pending priority ≥ returning), + regression test `tail_chain_skips_lower_priority_pending` (cpu suite green). (2) Deferred restart changed from fire-on-SEQEND-clear (tail-chained the handler forever: `wait=False` itself never returned) to **recorded, fired from `tick()` one buffer duration after the refill clear**: `wait=False` returns again fresh-boot and in audit; first handler return is now clean. Remaining under the cadence variant: a later synth-pull fault (`0x2563e`) during `wait=True` streaming — `wait=True` completion still open. Shipped fallback remains instant+pair auto-chain with recorded-not-fired restart (stalls safely).
 
 ## Microphone (V2)
 
 - PDM microphone via the PDM peripheral EASYDMA pump (`pdm_take_sample`/`pdm_complete_sample`); host supplies samples (bench: 440 Hz sine + noise when RUN_MIC P0.20 powered, silence otherwise).
 - `microphone.sound_level()` returns 0 with silence fill (audit cell). Stimulus path: host fills PDM buffers; level accuracy vs SPL is uncalibrated. ⏳ SPL accuracy.
+
+## I2S
+
+- I2S @ `0x40025000` (IRQ37): full CONFIG cluster stored (MODE/RXEN/TXEN/MCKEN/MCKFREQ/RATIO/SWIDTH/ALIGN/FORMAT/CHANNELS), PSEL MCK/SCK/LRCK/SDIN/SDOUT stored (reset disconnected), shared `RXTXD.MAXCNT` sample count. Sample movement is EASYDMA: TASKS_START stages enabled directions via `i2s_take_rx`/`i2s_take_tx` (RXEN/TXEN gate staging, silicon only clocks enabled directions), RXPTRUPD/TXPTRUPD events per staged direction, STOPPED on TASKS_STOP. TX bytes also land in a capture FIFO (`i2s_take_capture`) for browser playback/test compare. Proved by cargo I2S tests + `i2s_nrf` blinky proof. (Not used by stock micro:bit firmwares — available-model surface.)
 
 ## Edge connector
 
@@ -104,9 +116,21 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 - PWM: PWM0–3 with host readback gear (`pwm_observe_seq_word`, `pwm_get_duty`, `pwm_get_freq_hz`); duty drives LED models on the wired pin (frontend P164 cells).
 - I2C: TWIM0 (edge, DMA taps + bridge) and TWIM1 (internal sensors, DMA + polling byte path). SPI: SPIM0/2/3 taps with slave models + DMA loopback. UART: UARTE0 console with paced single-slot RXD drip (`EVENTS_RXDRDY` gate + RXD DMA ring mirror) and UARTE TX DMA completion.
 
+## QSPI external flash (64 Mbit)
+
+- Indirect transfers via EasyDMA pumps (`take_read`/`take_write`/`take_erase` + completions): READ/WRITE with host-moved bytes, AND-program semantics (bits clear 1→0 only, like flash), ERASE.PTR/LEN 4KB/64KB fills `0xFF`. Registered flash image (`qspi_register_flash`, JS host owns its copy in bench pumps) backs native tests and documents the JS contract.
+- Custom instructions: short form executes on CINSTRCONF write (≤8 data bytes via CINSTRDAT0/1: JEDEC `0x9F` → `EF 40 17` W25Q64, RDSR `0x05/0x35`, READ `0x03`, Page Program `0x02`, Sector/Block/Chip Erase `0x20/0xD8/0xC7`, power opcodes accepted); long form (LFEN) stages through the READ/WRITE EasyDMA legs (SFDP-class reads). STATUS.READY reads 1; READY event + IRQ41 on completion.
+- ⏳ **Memory-mapped XIP window (`0x12000000`) is not implemented** — indirect path only. No proven firmware consumer in-tree (CircuitPython boot measured zero QSPI writes; see USB section), and XIP would need a `cpu/mem.rs` window (owner-locked dir). CINSTRCONF LENGTH is treated as total-incl-opcode; a JS sanity check suggests nrfx may encode bytes−1 — unverified against a real consumer, flagged here rather than guessed.
+
+## PPI (programmable peripheral interconnect)
+
+- 20 channels @ `0x4001F000` (IRQ32): CHEN/CHENSET/CHENCLR, CH[n].EEP/TEP, FORK[n].TEP (second task endpoint), CHG groups (TASKS_CHG EN/DIS). Dispatch runs every `tick()`: TIMER COMPARE endpoints fire **per match pulse** (timer pulse counters — silicon PPI sees the event signal, independent of the EVENTS latch), all other endpoints edge-detect the event register (once per set; firmware clears as usual). Endpoints inside the PPI window itself are skipped (re-entrancy guard).
+- Proved by cargo PPI tests (TIMER→GPIOTE, FORK second-task, pulse dispatch with latched event + no retro-fire after re-enable) and live CODAL SAADC scan (TIMER2→SAMPLE at programmed rate, SAADC.END→START chaining).
+
 ## Radio
 
 - Bare-metal RADIO peripheral with EASYDMA TX/RX, CRC + whitening air emulation (on-air bytes carry valid trailing CRC per live CRCCNF/POLY/INIT; RAM staging stays CRC-free like silicon). Link-budget helpers (`radio_txpower_dbm`, `radio_air_rssi_dbm`, lossy injection) model range/RSSI numerically.
+- PHYs: BLE 1Mbit/2Mbit and coded LR (125kbit with CI-field RATEBOOST switch to LR500, `PHYEND`/`CTEPRESENT` air-edge events), IEEE 802.15.4 (ED energy-detect, CCA clear-channel assessment vs host level, MHR header matching, DEVMATCH/DEVMISS address matching), DFE AoA/AoD IQ sampling staged at RX completion (`take_dfe_sample`), bit counter (BCMATCH), STATE ramp map (RxRu→READY→RxIdle→Rx, TxRu→…→Tx), TIFS/SFD/MODECNF0 stored (POWER must be 1 for tasks to act). TXREADY/RXREADY assert with READY (ramp-complete quantum).
 - Proved by: owner `run_mpy_radio.mjs` (MicroPython `radio.on/send/receive` loopback returns `ping`), TS radio face in `test:wasm`.
 - Address groups/channels: guest-programmed RADIO registers (prefix/base addresses, frequency) are modelled; two-board radio-to-radio cells are frontend Phase 2 work. ⏳ (multi-board radio cell pending)
 
@@ -117,15 +141,40 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 - MicroPython has **no** BLE module in the pinned v2.1.2 image (`MICROBIT_BLE_ENABLED=0`; `import bluetooth` → ImportError, audit-proven) — that is a firmware property, not an engine gap. MakeCode bluetooth blocks run on the same SVC face (firmware-side).
 - **CircuitPython `_bleio`**: CP boots to its supervisor banner (below) and idles in SD power-mode wait — no REPL/workflow connection exists in the probe (UART injection after banner: no echo/`42`/`>>>` to vt12657; RADIO unconfigured), so the `_bleio` reality table is measured-blocked, not passed: Adapter/scan/advertising/connect all *not reachable* (advertisement data: none seen, RADIO FREQ/TXPOWER=0 at idle). Engine-side CP SVC routing is fixed (S113 aliases + fall-through to the in-flash S113 when svc16 observed/VTOR≠0, `904748b`–`a2fbb5b`); direct-app MP/MakeCode (no svc16 through the engine in bench recipes) keep the virtual-air S132 model — cargo BLE suites + MP audit radio cell verified green post-merge (302/302).
 
+## NFC (NFCT)
+
+- NFC-A tag peripheral @ `0x40005000` (IRQ5): Disabled/Sense/Field/Active/Sleep state machine, full SVD task/event face (ACTIVATE/SENSE/STARTTX/ENABLERXDATA/GOIDLE/GOSLEEP; READY/FIELDDETECTED/FIELDLOST/TX/RX frame events, SELECTED, COLLISION, AUTOCOLRESSTARTED), EasyDMA packet staging (driver moves bytes and completes RX/TX; `PACKETPTR`/`MAXLEN`), frame-config parity/CRC/SOF bits stored, NFCID1 regs stored. Field presence/selection is host-driven (`nfc` pin-route model in the bench: antenna pins P0.09/P0.10 double as edge GPIO1/GPIO2). Proved by cargo NFCT tests + `nfct_nrf` blinky proof. Peer-to-peer (NFC-B/F/V) modes are not part of this peripheral on nRF52833 (NFC-A tag only, like silicon).
+
 ## USB
 
 - USBD device model with EP0 SETUP injection, EPIN/EPOUT/ISO DMA pumps, SOF/RESET/USBEVENT signalling. Owner firmware proofs (`usbdev`, `usbep`) pass in the cargo suite.
 - ✅ **CircuitPython boots to the supervisor banner and idle** (both MBR→SD chain and direct-app; 2026-12-12, merged `test/microbit-cpboot`): `Serial console setup` → `Board ID:microbit_v2`, `UID:78563412F0DEBC9A`, `BLE:CIRCUITPY4731 | Done | 10.3.2` by vt≈2063–2500 ms, **no resets after the expected DFU double-tap pair** (previously SYSRESET-looped at vt2060). Five measured blockers fixed in sequence: sub-word MMIO writes clobbering neighbour NVIC priority lanes (`904748b`, IPR22 validator `0x2002`), `USER_MEM_REPLY` pre-allocated handle rejection (`8611635`), SVC 0x12 dispatch shadowing `sd_softdevice_is_enabled` (`e9b5616`), S113-vs-S132 SVC numbering divergence (aliases + systemic fall-through to the in-flash SD on svc16/VTOR, `04e1267`/`ddd543c`/`a2fbb5b`), SD RTC handler never running because INTENCLR reads returned 0 (`794092b`). Guest then idles in SD power-mode wait (`0x2ff9`, svc0x41) — progress needs an external workflow event (BLE central / KL27 stimulus), frontend territory.
 - Measured negatives (hardware-true for CP micro:bit V2, not engine gaps): **QSPI never touched at boot** (zero guest writes to `0x40029000` to vt12657; no QSPI base word in the image — FS is not QSPI-at-boot, so CINSTRCONF LENGTH/LFEN encodings remain guest-unverified; note the engine returns LENGTH−1 data bytes for short custom instructions, re-verify against PS/nrfx enum if a QSPI consumer appears). **USBD never enabled** (ENABLE=0 throughout; KL27 owns the USB port on this board — CP workflow here is BLE, CDC enumeration does not apply). USBD model itself remains proven by owner firmware proofs above.
 
+## KL27 interface MCU
+
+- The V2 KL27 (separate MCU) owns the USB port (mass-storage drag-drop flashing, CDC/UART relay to the nRF) and power management dialogue. Engine-side it is a **host model** (`demo/parts/kl27.js`, delegated from the TWIM1 owner in `lsm303.js`): UIPM register protocol @ I2C `0x70` (READ/WRITE_REQ/RSP, props BOARD_REV/I2C_VER/DAPLINK_VER/POWER_SRC/POWER_CONS/USB_STATE/KL27_MODE/LED_STATE/USER_EVENT, BUSY/INCOMPLETE status, e8777 first-message-lost errata lead-NOP handled) and USB-FLASH transact geometry (`0x39`, BE32 addr/len headers), plus board parts (logo P1.04, speaker P0.00, RUN_MIC P0.20, mic P0.05). Drag-drop file transfer and CDC byte relay to a host are bench/frontend (`tools/`, frontend runner), not engine-core — CircuitPython's supervisor idle waits on exactly this KL27/USB workflow (see USB section).
+
 ## Power and clocks
 
-- CLOCK/POWER: HFCLK/LFCLK start events, System OFF request pump, POF warn. WDT with expiry reset + sleep/halt gates. RTC0/1/2, TIMER0–4, SysTick, DWT — all driven from the single instruction-count clock (see Timing above).
+- CLOCK/POWER (combined @ `0x40000000`, IRQ0): HFCLKSTART/STOP + LFCLKSTART/STOP tasks with STARTED events and debounce registers stored; LFCLK calibration flow (`TASKS_CAL` → DONE) and calibration timer (`CTSTART`/`CTSTOP`, CTIV × 0.25 s → CTTO, one-shot); LFCLKSRC RW stored (source choice does not change the rational-rate LFCLK model, pace-gated). POWER: RESETREAS latch, POFWARN host-driven against the stored POFCON threshold (`pof_warn()` host API), USBDETECTED/USBRE moved/PWRRDY latch on read while USBD enabled (`USBREGSTATUS=0x3`), SLEEPENTER/SLEEPEXIT, SYSTEMOFF write arms a request the host pump takes (`take_systemoff`), DCDCEN/POFCON stored, MAINREGSTATUS reads 1 (main regulator).
+- WDT with expiry reset + sleep/halt gates. RTC0/1/2, TIMER0–4, SysTick, DWT — all driven from the single instruction-count clock (see Timing above).
+
+## FICR / UICR / NVMC
+
+- FICR (`0x10000000`, read-only): full SVD constant face (CODEPAGESIZE/CODESIZE, DEVICEID, ER/IR roots, DEVICEADDR/TYPE, INFO.PART/RAM/FLASH, PRODTEST, TEMP trim, NFC TAGHEADERs) — boot code reads DEVICEID/INFO very early; constants are required or boot hangs.
+- UICR (`0x10001000`, customer NVM): flat erased-`0xFFFFFFFF` store at SVD offsets (NRFFW/NRFHW/CUSTOMER/PSELRESET/APPROTECT/NFCPINS/DEBUGCTRL/REGOUT0); host seeds words from the firmware hex at load (bench recipe), firmware writes land in the same store.
+- NVMC (`0x4001E000`): FLASHCONFIG/ERASEPAGE/ERASEALL/WRITE staging with READY semantics; erase staging is bounds-checked to in-flash pages (MEDurity fix `df51719` — out-of-flash staging no longer panics the host on lazy erase); lazy page erase applies on first access after staging so erase→program ordering is deterministic under coarse host pumps.
+
+## Miscellaneous peripherals
+
+- **COMP** (`0x40013000`): analog comparator, START/SAMPLE→RESULT against THDOWN/THUP thresholds, DOWN/UP/CROSS events + shorts, HYST/REFSEL/EXTREFSEL stored; host sets the compare level via driver API.
+- **QDEC** (`0x40012000`): quadrature decoder (edge P13–P15), ACC/ACCDBL accumulators with READCLR/RDCLRDBL tasks, SAMPLEPER/REPORTPER, DBFEN debounce, LED preload/pre registers stored.
+- **MWU** (`0x40020000`): memory watch unit, REGION[0..3] + PREGION[0..1] (32-subregion masks), WA/RA events + NMIEN routing, SUBSTAT write-1-clear.
+- **EGU0–5 / SWI0–5**: software-triggered events (TRIGGER[n] → TRIGGERED[n] + IRQ when enabled) — the SoftDevice/mbed deferred-work mechanism.
+- **RNG** (`0x4000D000`): VALUE via deterministic LCG seeded from the instruction count (DERCEN stored; bias-correction has no value-domain effect by construction), VALRDY_STOP short.
+- **AAR/ECB/CCM** (`0x4000E000`/`0x4000F000`): AES-128 engine jobs are driver-side (model has no RAM handle): STARTECB stages `take_ecb` → driver encrypts in place → `complete_ecb` (ENDECB); AAR KSGEN completes at once under its CNF layout. SMP key material itself uses the engine `smp_crypto` implementation (BLE section).
+- **ITM** (`0xE0000000`): stimulus-port console only — STIM0 writes sink to the UART output when TCR.ITMENA + TER[0] are set (SendChar idiom); everything else reads-as-0. **No SWO trace port** (see limitations).
 
 ## Per-runtime support
 
@@ -134,11 +183,12 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 | MakeCode (CODAL) | vendored `demo/firmware/mbcodal-*.hex` presets | ✅ matrix presets (9/9 lit-set exact), arrows/smiley/heart/plot/scroll/rotation. Full TS→hex compile path is frontend-side (Phase 2). |
 | MicroPython | `demo/firmware/micropython-microbit-v2.1.2.hex` (v1.18) | ✅ audit-minus-audio 33/34 gating cells (`run_mpy_audit.mjs`): display, buttons, accel values/tilt/freefall/shake, temperature, pins digital+analog (pin0 **and pin1 channel switch**), compass `heading()` dwell calibration (HDG2/HDG3 Δ90°), radio TX, mic `sound_level`, sleep timing, module inventory. XFAIL: `audio.play(wait=True)` only. Full-audit order currently cascades from a pre-existing audio-cell heap wedge (baseline-reproduced, see Speaker section); audio/music `wait=False` pass in isolation. |
 | CircuitPython | Adafruit CircuitPython **10.3.2**, `microbit_v2` combined hex, <https://downloads.circuitpython.org/bin/microbit_v2/en_US/adafruit-circuitpython-microbit_v2-en_US-10.3.2.combined.hex>, sha256 `8608d187e844af929607b920a7e0376137d1ccec2239c9483cf9c95fa5b8e44c` | ✅ boots to supervisor banner + idle in chain and direct modes (see USB); QSPI/USBD not exercised by this firmware on this board (measured); `_bleio` table + CP pace blocked at workflow idle (no REPL path in probe). |
-| Bare-metal C/C++ (GCC) | `blinky/` proofs | ✅ 21 firmware proofs in cargo suite (BLE conformance/pairing/roles, matrix, DMA, USB, sensors, I2S, NFC…). |
+| Bare-metal C/C++ (GCC) | `blinky/` proofs | ✅ 26 blinky proof images (58 boot references in cpu tests; BLE conformance/pairing/roles/phys, matrix, DMA, USB dev/ep/iso, sensors, I2S, NFC, PDM, SPIM2/3, UARTE1, WDT, senseface…). |
 
 ## Build and mirrors
 
-- Build: `wasm-pack build nrf52833-periph-wasm --target web --out-dir demo/pkg` (also `--out-dir demo/parts/pkg-test-handshake` for the Node test harnesses). Both outputs are the same build.
+- Build: `wasm-pack build nrf52833-periph-wasm --target web --out-dir demo/pkg` (also `--out-dir demo/parts/pkg-test-handshake` for the Node test harnesses). Both outputs are the same build. (wasm-pack resolves `--out-dir` relative to the crate dir; copy `nrf52833-periph-wasm/demo/pkg` → `demo/pkg`.)
+- Firmware inventory (vendored): `demo/firmware/micropython-microbit-v2.1.2.hex` (MicroPython v1.18), 9 MakeCode/CODAL preset hexes `mbcodal-{arrow,binary,blink,east,heart,plot,rotation,scroll,smiley,south,west}.hex` (CODAL version unpinned in-repo — whatever produced the presets at vendoring time), `blinky/*.bin` ×26 bare-metal proofs; CircuitPython 10.3.2 combined hex lives frontend-side (`wt-microbit/public/firmware/microbit/`, sha256 in the runtime table above). Host parts (sensor/KL27/pin models) live in `demo/parts/{lsm303,kl27,pins,…}.js`.
 - Current engine pkg: `demo/pkg/nrf52833_periph_wasm_bg.wasm` sha256 **`ee10d9ea2df2472a87b1a01d3b50e7e36ffea236e48509b8259cfdedb1516ce9`** (2026-12-12, branch `test/microbit-engine` @ `6f1cd0a` incl. Lane B compass/pin-switch + Lane C CP boot merges; cargo **302/302**).
 - Frontend mirrors (refreshed 2026-12-12, `wt-microbit` @ `44fbc0fe`): `src/worker/engines/microbit/` glue + `public/wasm/` wasm + `public/vendor/board-engines/microbit/` — byte-identical (sha256 proof in integration commit; unit pin in `tests/unit/worker/microbit-engine-pair.test.mjs`). Mirror refresh to `ee10d9ea…` follows this pkg (Phase 2 integration step).
 - Verify: `cargo test --manifest-path nrf52833-periph-wasm/Cargo.toml -- --test-threads=1` (302 tests) · `npm run test:wasm --prefix demo` (handshake, parts, MPY/JS/PY/TS faces, REPL, MPY radio, GPIO examples, MC matrix, MP audit) · `PACE_DUR_MS=60000 PACE_SPEED=1 node demo/parts/ble_lang/run_pace.mjs` (speed gate, wall-paced). Pace note (2026-12-12 evening): clean-load PASS stands (1× finalErr 0.009–0.017%, 2× ≤0.052% above); under multi-lane host load the wall slope saturates at host throughput (~1.2× at 2× setting, baseline pkg identical) while guest-tick vs VT agreement stays 0.003–0.006% — clock model exact, host-bound.
@@ -152,6 +202,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 5. **Light-level accuracy** — returns 0 under all SAADC stimuli (swept ch0–7); needs a host matrix-pin RC stimulus model in the bench pump for a calibrated claim.
 6. **RAM percentiles** — measured points so far: Node boot+exec probe peak RSS 98 MB (`/usr/bin/time -v`, MP boot + 10 REPL execs, 7.3 s wall); engine target idle ≤256 MB holds for headless cells. Browser worker percentiles per cell type still to measure (Phase 2, one chromium page, >1 GB renderer abort).
 7. **Frontend integration (Phase 2)** — MakeCode compile path (browser pack vs backend), bluetooth/radio two-board cells, CircuitPython env packaging (`code.py` via the MicroPython packaging path), catalog/runner wiring for `circuitpython` env.
+8. **Explicitly not emulated** — SWD/J-Link debug access; USB host mode (USBD is device-only, as silicon); QSPI memory-mapped XIP window `@0x12000000` (indirect DMA/custom paths only, see QSPI section); ITM/SWO trace export (stimulus console only); KL27 USB mass-storage drag-drop + CDC relay (host/frontend model in `kl27.js`, not engine core); battery fuel gauge (no such hardware on nRF52833 — supply is POFWARN-threshold only).
 
 ## Security notes
 

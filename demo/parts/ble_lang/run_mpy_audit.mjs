@@ -302,19 +302,7 @@ for (const mn of ["bluetooth"]) {
     } catch (e) { console.log("PIN1DUMP err", String(e)); }
   }
 }
-  // audio.play(wait=True): blocks until playback completes; never returns
-  // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
-  // CODAL speaker streams via SEQEND ping-pong refill (NRF52PWM tryPull);
-  // instant completion + pair auto-chain stalls it after the first pair,
-  // and every restart variant tried (timed cadence, deferred restart on
-  // SEQEND-clear/tick) desyncs its ManagedBuffer pool — synth pull
-  // HardFaults (precise BusFault, BFAR = sample data as pointer). Guest
-  // stays alive and PWM state is observable; only completion signalling
-  // (expression-active count) never clears. XFAIL with that evidence.
-  const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
-  cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
-}
-// --- compass (probed last: heading() enters the CODAL calibration loop,
+// --- compass (before audio wait=True wedge: heading() enters the CODAL calibration loop,
 // which exits only after the accelerometer tilt cursor visits ALL 25
 // display cells (bucket thresholds +-200/+-680 mg on getX/getY; exit
 // r7>24). A static field or constant-tilt planar rotation can never
@@ -346,6 +334,18 @@ for (const mn of ["bluetooth"]) {
     const delta = h2 !== undefined && h3 !== undefined ? Math.abs(+h3 - +h2) : -1;
     cell("compass HDG2/HDG3 differ ~90deg on x/y field swap", delta >= 80 && delta <= 100, `HDG2=${h2} HDG3=${h3} delta=${delta}`);
   }
+}
+  // audio.play(wait=True): blocks until playback completes; never returns
+  // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
+  // CODAL speaker streams via SEQEND ping-pong refill (NRF52PWM tryPull);
+  // instant completion + pair auto-chain stalls it after the first pair,
+  // and every restart variant tried (timed cadence, deferred restart on
+  // SEQEND-clear/tick) desyncs its ManagedBuffer pool — synth pull
+  // HardFaults (precise BusFault, BFAR = sample data as pointer). Guest
+  // stays alive and PWM state is observable; only completion signalling
+  // (expression-active count) never clears. XFAIL with that evidence.
+  const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
+  cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
 }
 cell("fault-free", cpu.fault_pc() === 0xffffffff, `fault=${cpu.fault_pc().toString(16)}`);
 Date.now = realNow;
