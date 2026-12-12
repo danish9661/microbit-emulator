@@ -288,6 +288,14 @@ for (const mn of ["bluetooth"]) {
   // audio.play(wait=True) XFAIL had already wedged the guest).
   const r = execRepl("print('MIC', microphone.sound_level())", 20000);
   cell("microphone.sound_level() (PDM silence=0)", /MIC 0/.test(r.out), grab(r.out, /MIC.*/) + ` complete=${r.complete}`);
+{
+  // pin1 analog after pin0 analog: CODAL ADC disable spins on SAADC
+  // STATUS.BUSY==0 before STOP. Fixed by BUSY=converting semantics in
+  // saadc_nrf (busy set by SAMPLE, retrigger-while-pending ignored):
+  // probe_pinsw shows AN1 completing (shared DMA source value 128).
+  const r = execRepl("pin1.read_analog()\nsleep(200)\nprint('AN1', pin1.read_analog())", 12000);
+  cell("pin1 analog after pin0 (channel switch)", r.complete && /AN1 128/.test(r.out), grab(r.out, /AN1.*/) || "incomplete");
+}
   // audio.play(wait=True): blocks until playback completes; never returns
   // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
   // CODAL speaker streams via SEQEND ping-pong refill (NRF52PWM tryPull);
@@ -299,14 +307,6 @@ for (const mn of ["bluetooth"]) {
   // (expression-active count) never clears. XFAIL with that evidence.
   const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
   cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
-}
-{
-  // pin1 analog after pin0 analog: CODAL ADC disable spins on SAADC
-  // STATUS.BUSY==0 before STOP. Fixed by BUSY=converting semantics in
-  // saadc_nrf (busy set by SAMPLE, retrigger-while-pending ignored):
-  // probe_pinsw shows AN1 completing (shared DMA source value 128).
-  const r = execRepl("pin1.read_analog()\nsleep(200)\nprint('AN1', pin1.read_analog())", 12000);
-  cell("pin1 analog after pin0 (channel switch)", r.complete && /AN1 128/.test(r.out), grab(r.out, /AN1.*/) || "incomplete");
 }
 // --- compass (XFAIL, probed last: heading() blocks in the guest CODAL
 // calibration loop under static, planar-rotating and spherical-rotating
