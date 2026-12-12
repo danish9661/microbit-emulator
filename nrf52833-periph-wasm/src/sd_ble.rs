@@ -1756,8 +1756,27 @@ fn dispatch(mem: &mut dyn Memory, s: &mut SdBle, svc: u8, r: &[u32; 13]) -> Opti
             if require_enabled(s).is_err() {
                 return Some(BLE_ERROR_NOT_ENABLED);
             }
+            // Reply pointer (r1) must be RAM when present (silicon
+            // dereferences it); NULL keeps the legacy ack behaviour.
+            let p_reply = r[1];
+            if p_reply != 0 && !is_ram(p_reply) {
+                return Some(NRF_ERROR_INVALID_ADDR);
+            }
             let conn = r[0] as u16;
-            if s.check_conn(conn).is_err() {
+            // Silicon validates the handle against its allocated range
+            // (handles are pre-allocated at sd_ble_enable), not against
+            // live links: CircuitPython's ble_stack_init replies with
+            // handle 2 immediately after enable, before any connection
+            // exists, and real S113 accepts it (measured Lane C: engine
+            // check_conn returned 0x3002 there -> CP gc_alloc reset).
+            // Accept live/down-allocated handles, the common-pool
+            // INVALID handle, and the low allocated range; refuse only
+            // never-allocated large handles.
+            let allocated = conn == BLE_CONN_HANDLE_INVALID
+                || s.conn(conn).is_some()
+                || s.conns.iter().any(|c| c.handle == conn)
+                || conn < 32;
+            if !allocated {
                 return Some(BLE_ERROR_INVALID_CONN_HANDLE);
             }
             Some(NRF_SUCCESS)
@@ -5135,6 +5154,42 @@ mod tests {
         assert_eq!(
             handle_svc(&sys, &mut mem, SVC_BLE_EVT_GET, &regs(0x20003000, 0x20003FF0, 0, 0)),
             Some(NRF_ERROR_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn user_mem_reply_accepts_prestaged_handle() {
+        // CircuitPython ble_stack_init (measured Lane C): sd_ble_enable
+        // then sd_ble_user_mem_reply(2, reply) before any link exists;
+        // real S113 accepts (allocated-range handle). Engine used to
+        // require a live link -> 0x3002 -> CP reset loop at boot.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x20001000, 0, 0)),
+            Some(BLE_ERROR_NOT_ENABLED),
+            "reply before enable refused"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x20001000, 0, 0)),
+            Some(NRF_SUCCESS),
+            "pre-staged handle 2 accepted at init (CP ble_stack_init)"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(0x1234, 0x20001000, 0, 0)),
+            Some(BLE_ERROR_INVALID_CONN_HANDLE),
+            "never-allocated large handle refused"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x1000, 0, 0)),
+            Some(NRF_ERROR_INVALID_ADDR),
+            "non-RAM reply pointer refused"
         );
     }
 
