@@ -1,4 +1,4 @@
-use crate::system::{instruction_count, System};
+use crate::system::System;
 use super::Peripheral;
 
 /// PWM0 0x4001C000 / PWM1 0x40021000 / PWM2 0x40022000 / PWM3 0x4002D000
@@ -61,14 +61,10 @@ pub struct PwmNrf {
     /// Most recently started sequence (NEXTSTEP steps it even after an
     /// instant completion, per the blinky/periph2_nrf firmware contract).
     last_seq: Option<usize>,
-    /// Deferred pair/SEQ0 restart. Armed by loop accounting; the guest's
-    /// SEQEND-clear (its refill point) starts the cadence timer
-    /// (`restart_at` = clear + one buffer duration), and tick() fires it
-    /// when due — never inside the clear write itself (see model doc).
+    /// Deferred pair/SEQ0 restart, recorded by loop accounting and never
+    /// fired (see tick()/model doc: firing desyncs the CODAL speaker's
+    /// ManagedBuffer pool).
     pending_restart: Option<usize>,
-    /// Core-tick deadline for the deferred restart; u64::MAX = disarmed
-    /// (no SEQEND clear seen since the restart was armed).
-    restart_at: u64,
     seq_ptr: [u32; 2],
     seq_cnt: [u32; 2],
     seq_refresh: [u32; 2],
@@ -97,7 +93,7 @@ impl PwmNrf {
             ev_periodend: false, ev_loopsdone: false, intenset: 0, shorts: 0,
             mode: 0, countertop: 0, prescaler: 0, decoder: 0, loopcnt: 0,
             loop_remaining: 0, active_seq: None, last_seq: None,
-            pending_restart: None, restart_at: u64::MAX,
+            pending_restart: None,
             seq_ptr: [0; 2], seq_cnt: [0; 2], seq_refresh: [0; 2],
             seq_enddelay: [0; 2], pselout: [0xFFFF_FFFF; 4],
             duty_bp: 0,
@@ -128,7 +124,7 @@ impl PwmNrf {
     /// loop forever on LOOPSDONE_SEQSTARTn with CNT==0 — the emulator
     /// terminates instead; documented divergence, same as RADIO cascade).
     /// LOOPSDONE shorts at exhaustion: STOP halts now; SEQSTARTn
-    /// restarts are DEFERRED past the guest's SEQEND-clear refill point
+    /// restarts are recorded-only (never fired, see tick())
     /// by one buffer duration, fired from tick() (see write()/tick()).
     fn loopsdone_fire(&mut self, sys: &System, restart_seq: usize) {
         self.ev_loopsdone = true;
@@ -141,7 +137,6 @@ impl PwmNrf {
             // LOOPSDONE_SEQSTARTn short armed: restart armed; the cadence
             // timer starts at the guest's SEQEND clear (refill point).
             self.pending_restart = Some(restart_seq);
-            self.restart_at = u64::MAX;
         }
     }
     /// Start sequence n: latch SEQSTARTED + instant SEQEND completion
@@ -166,15 +161,6 @@ impl PwmNrf {
     }
     fn seq_duration(&self, n: usize) -> u64 {
         self.seq_cnt[n] as u64 * self.period_core_ticks()
-    }
-    /// Buffer duration gating a deferred restart of `seq`: the pair
-    /// (SEQ0+SEQ1) in pair mode, else the single sequence.
-    fn restart_duration(&self, seq: usize) -> u64 {
-        if seq == 0 && self.seq_cnt[1] > 0 {
-            self.seq_duration(0) + self.seq_duration(1)
-        } else {
-            self.seq_duration(seq)
-        }
     }
     fn seqstart(&mut self, sys: &System, n: usize) {
         self.active_seq = Some(n);
@@ -215,7 +201,6 @@ impl PwmNrf {
                 self.loopsdone_fire(sys, 0);
             } else {
                 self.pending_restart = Some(0);
-                self.restart_at = u64::MAX;
             }
         } else if n == 1 {
             if self.loop_remaining == 0 {
@@ -226,7 +211,6 @@ impl PwmNrf {
                 self.loopsdone_fire(sys, 0);
             } else {
                 self.pending_restart = Some(0);
-                self.restart_at = u64::MAX;
             }
         } else {
             // manual pair semantics: SEQ0 (re)loads the count
@@ -350,15 +334,11 @@ impl Peripheral for PwmNrf {
                 self.active_seq = None;
                 self.last_seq = None;
                 self.pending_restart = None;
-                self.restart_at = u64::MAX;
                 self.ev_stopped = true;
                 self.fire(sys, 1 << 1);
             }
             0x008 | 0x00C => {
                 let n = ((offset - 0x008) >> 2) as usize;
-                // Manual (re)start supersedes any deferred restart.
-                self.pending_restart = None;
-                self.restart_at = u64::MAX;
                 self.seqstart(sys, n);
             }
             0x010 => {
@@ -376,21 +356,8 @@ impl Peripheral for PwmNrf {
                 if value == 0 {
                     let n = ((offset - 0x110) >> 2) as usize;
                     self.ev_seqend[n] = false;
-                    // Refill point: the guest cleared SEQEND after refilling
-                    // its slot (CODAL handler order, measured). Arm the
-                    // cadence timer — tick() fires the deferred restart one
-                    // buffer duration from now. Never fire it HERE: firing
-                    // on the clear re-latches SEQEND inside the refill IRQ
-                    // and tail-chains the handler forever under instant
-                    // completion (thread starved, audio.play(wait=False)
-                    // never returns — measured fresh-boot + audit). The
-                    // tick-delayed fire gives the guest a full buffer of
-                    // thread time between handler entries, at cadence.
-                    if self.pending_restart.is_some() && self.restart_at == u64::MAX {
-                        let seq = self.pending_restart.unwrap();
-                        self.restart_at = instruction_count()
-                            .wrapping_add(self.restart_duration(seq));
-                    }
+                    // Deferred restart stays recorded-only (see tick()):
+                    // never fire here either.
                 }
             }
             0x118 => if value == 0 { self.ev_periodend = false; }
@@ -416,17 +383,14 @@ impl Peripheral for PwmNrf {
         }
     }
     fn tick(&mut self, sys: &System) {
-        // Deferred cadence restart: fire once the buffer duration since
-        // the guest's refill clear has elapsed (see write() SEQEND arm).
-        if let Some(seq) = self.pending_restart {
-            if self.restart_at != u64::MAX
-                && instruction_count().wrapping_sub(self.restart_at) < (1u64 << 63)
-            {
-                self.pending_restart = None;
-                self.restart_at = u64::MAX;
-                self.seqstart(sys, seq);
-            }
-        }
+        // Deferred restarts stay recorded-only: firing them (on the
+        // SEQEND clear or from tick one buffer later) desyncs the CODAL
+        // speaker's ManagedBuffer pool and HardFaults the synth pull in
+        // music.play(wait=False) (A/B measured 2026-12-13: tick fire ->
+        // precise BusFault, PC 0x522ae, BFAR 0x200699cb; disabled ->
+        // audio/music/mic all return). wait=True completion needs the
+        // owner CPU/audio-model work documented in FEATURES.
+        let _ = sys;
     }
 }
 
@@ -567,11 +531,12 @@ mod tests {
         sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1)
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no relatch on SEQEND clears (cadence timer armed)");
         assert_eq!(sys.p.read(&sys, 0x4001C114, 4), 0, "SEQEND1 stays cleared");
-        // One pair duration (2 x CNT4 x TOP100 x 4cy = 3200) after the
-        // clear, tick() fires the deferred restart: pair replays.
+        // Recorded-only: no relatch even after the pair duration passes
+        // and the host ticks (firing desyncs the speaker pool, A/B above).
         crate::system::INSTRUCTION_COUNT.fetch_add(4000, std::sync::atomic::Ordering::Relaxed);
         sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "tick-fired restart relatches SEQEND0 after cadence");
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "recorded-not-fired: no relatch after time");
+        assert_eq!(sys.p.read(&sys, 0x4001C114, 4), 0, "SEQEND1 stays cleared");
     }
     #[test]
     fn freq_hz_from_config_registers() {
