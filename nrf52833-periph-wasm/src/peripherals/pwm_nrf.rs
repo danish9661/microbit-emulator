@@ -1,4 +1,4 @@
-use crate::system::{instruction_count, System};
+use crate::system::System;
 use super::Peripheral;
 
 /// PWM0 0x4001C000 / PWM1 0x40021000 / PWM2 0x40022000 / PWM3 0x4002D000
@@ -15,19 +15,22 @@ use super::Peripheral;
 ///   PRESCALER 0x50C (3-bit), DECODER 0x510 (LOAD 1:0, MODE bit8),
 ///   LOOP 0x514 (CNT 15:0), SEQ[n].PTR 0x520+8n / CNT 0x524+8n /
 ///   REFRESH 0x528+8n / ENDDELAY 0x52C+8n, PSEL.OUT[4] 0x560+4n.
-/// Playback is TIMED: SEQSTART[n] latches SEQSTARTED immediately and
-/// schedules PWMPERIODEND per PWM period and SEQEND after SEQ[n].CNT
-/// periods (zero-length sequences complete instantly); no waveform
-/// RAM handle in the model. Hardware chaining is modelled at the points the
+/// Playback completion is at the task quantum: SEQSTART[n] latches
+/// SEQSTARTED+SEQEND+PWMPERIODEND immediately (no waveform RAM handle
+/// in the model). Hardware chaining is modelled at the points the
 /// guest can observe: SEQ0 completion auto-starts SEQ1 when
 /// SEQ1.CNT>0 (pair playback); pair / SEQ0-only-streaming completions
 /// count LOOP repetitions; LOOP.CNT==0 is play-once (done after the
-/// final sequence). Completions are pumped only from tick paths and
-/// EVENT-register reads, never from writes: completions cascading
-/// inside a guest write sequence (e.g. mid-tryPull SEQ.PTR
-/// programming in the speaker refill IRQ) desync streaming drivers'
-/// buffer pools (observed HardFaults), while anchored future
-/// deadlines give the guest its refill window between buffers. SHORTS: SEQENDn_STOP and
+/// final sequence). Repetitions remaining — and LOOPSDONE_SEQSTARTn
+/// shorts at exhaustion — arm a DEFERRED restart executed when the
+/// guest clears the matching SEQEND event in its refill IRQ: that
+/// clear is the instant-model stand-in for the hardware time between
+/// buffer plays, giving streaming drivers (CODAL speaker SEQEND
+/// ping-pong tryPull) their refill window. (History: plain instant
+/// completion stalled the speaker after its first buffer pair — SEQ1
+/// never auto-played and no restart path existed; fully-timed
+/// SEQEND/PERIODEND cadence faulted its ISR via completion cascades
+/// inside SEQ.PTR programming writes.) SHORTS: SEQENDn_STOP and
 /// LOOPSDONE_STOP halt with STOPPED immediately; LOOPSDONE_SEQSTARTn
 /// restarts are deferred as above. NEXTSTEP on the active (or most
 /// recent) sequence latches another SEQEND+PWMPERIODEND; on idle it
@@ -54,10 +57,9 @@ pub struct PwmNrf {
     /// Most recently started sequence (NEXTSTEP steps it even after an
     /// instant completion, per the blinky/periph2_nrf firmware contract).
     last_seq: Option<usize>,
-    /// Core-tick deadlines for timed playback: next PWMPERIODEND edge
-    /// and sequence end (anchored chaining). u64::MAX while idle.
-    next_period_at: u64,
-    seq_end_at: u64,
+    /// Deferred pair/SEQ0 restart, executed when the guest clears the
+    /// matching SEQEND event in its refill IRQ (see seqstart doc).
+    pending_restart: Option<usize>,
     seq_ptr: [u32; 2],
     seq_cnt: [u32; 2],
     seq_refresh: [u32; 2],
@@ -86,7 +88,7 @@ impl PwmNrf {
             ev_periodend: false, ev_loopsdone: false, intenset: 0, shorts: 0,
             mode: 0, countertop: 0, prescaler: 0, decoder: 0, loopcnt: 0,
             loop_remaining: 0, active_seq: None, last_seq: None,
-            next_period_at: u64::MAX, seq_end_at: u64::MAX,
+            pending_restart: None,
             seq_ptr: [0; 2], seq_cnt: [0; 2], seq_refresh: [0; 2],
             seq_enddelay: [0; 2], pselout: [0xFFFF_FFFF; 4],
             duty_bp: 0,
@@ -116,137 +118,91 @@ impl PwmNrf {
     /// via the chaining guard (silicon re-pulses per completion and would
     /// loop forever on LOOPSDONE_SEQSTARTn with CNT==0 — the emulator
     /// terminates instead; documented divergence, same as RADIO cascade).
-    /// One PWM period in core ticks: COUNTERTOP PWM ticks (x2 in
-    /// UpAndDown), PWM tick = 4<<(PRESCALER) core ticks (16MHz from the
-    /// 64MHz core). Matches freq_hz's period definition.
-    fn period_core_ticks(&self) -> u64 {
-        let top = (self.countertop & 0x7FFF) as u64;
-        if top == 0 { return 0; }
-        let ticks = if self.mode & 1 == 1 { top * 2 } else { top };
-        ticks * (4u64 << (self.prescaler & 7))
-    }
-    fn seq_duration(&self, n: usize) -> u64 {
-        self.seq_cnt[n] as u64 * self.period_core_ticks()
-    }
-    fn seqstart(&mut self, sys: &System, n: usize) {
-        self.seqstart_at(sys, n, instruction_count());
-    }
-    /// Start sequence n anchored at a scheduled core-tick time:
-    /// SEQSTARTED now, PERIODEND per period, SEQEND at the deadline
-    /// (instant when duration is 0). Hardware chaining anchors to the
-    /// previous sequence's scheduled end, not processing time, so
-    /// coarse host ticks cannot accumulate drift in looped playback.
-    fn seqstart_at(&mut self, sys: &System, n: usize, at: u64) {
-        self.active_seq = Some(n);
-        self.last_seq = Some(n);
-        self.ev_seqstarted[n] = true;
-        self.fire(sys, 1 << (2 + n));
-        let dur = self.seq_duration(n);
-        if dur == 0 {
-            self.complete_seq(sys, n, at);
-        } else {
-            self.seq_end_at = at.wrapping_add(dur);
-            self.next_period_at = at.wrapping_add(self.period_core_ticks());
-        }
-    }
-    /// LOOPSDONE at exhaustion: fire the event, then consume SHORTS —
-    /// STOP halts now; SEQSTARTn restarts anchored at the completed
-    /// sequence's scheduled end (true hardware chaining: the guest's
-    /// SEQEND refill IRQ runs in the virtual-time window that follows,
-    /// in its own execution context between host slices).
-    fn loopsdone_fire(&mut self, sys: &System, anchor: u64) {
+    /// LOOPSDONE shorts at exhaustion: STOP halts now; SEQSTARTn
+    /// restarts are DEFERRED to the guest's SEQEND-clear write (see
+    /// pending_restart in write()), giving streaming drivers their
+    /// refill window between instant pairs instead of collapsing the
+    /// whole loop inside one register write (which desyncs them).
+    fn loopsdone_fire(&mut self, sys: &System, restart_seq: usize) {
         self.ev_loopsdone = true;
         self.fire(sys, 1 << 7);
         if self.shorts & (1 << 4) != 0 {
             self.active_seq = None;
-            self.next_period_at = u64::MAX;
-            self.seq_end_at = u64::MAX;
             self.ev_stopped = true;
             self.fire(sys, 1 << 1);
-        } else if self.shorts & (1 << 2) != 0 {
-            self.seqstart_at(sys, 0, anchor);
-        } else if self.shorts & (1 << 3) != 0 {
-            self.seqstart_at(sys, 1, anchor);
+        } else if self.shorts & (1 << (2 + restart_seq)) != 0 {
+            // LOOPSDONE_SEQSTARTn short armed: restart deferred to the
+            // guest's SEQEND clear (its refill IRQ point).
+            self.pending_restart = Some(restart_seq);
         }
     }
-    /// Sequence n reached its end: SEQEND events (+SEQEND_STOP short),
-    /// pair auto-chain (SEQ0 -> SEQ1 when SEQ1.CNT>0), loop accounting
-    /// and LOOPSDONE at exhaustion. SEQ0-only counting applies only
-    /// with the streaming signature (SEQ1 unused + LOOP.CNT>0 +
-    /// LOOPSDONE_SEQSTART0 short — CODAL speaker); otherwise manual
-    /// pair semantics hold (blinky/periph2_nrf contract: SEQSTARTx
-    /// loads/drains the count). LOOP.CNT==0 is play-once: done after
-    /// the final sequence of the pair (or SEQ0).
-    fn complete_seq(&mut self, sys: &System, n: usize, anchor: u64) {
-        self.active_seq = None;
-        self.next_period_at = u64::MAX;
-        self.seq_end_at = u64::MAX;
+    /// Start sequence n: latch SEQSTARTED + instant SEQEND completion
+    /// (task-quantum semantics), then loop accounting. Pair mode
+    /// (SEQ1.CNT>0): SEQ0 completion auto-starts SEQ1 (hardware pair
+    /// playback); SEQ1 completion counts one repetition. SEQ0-only
+    /// streaming (SEQ1 unused + LOOP.CNT>0 + LOOPSDONE_SEQSTART0 short,
+    /// the CODAL speaker signature) counts SEQ0 completions. Manual
+    /// pair semantics otherwise (SEQSTARTx loads/drains the count,
+    /// blinky/periph2_nrf contract). Repetitions remaining (or a
+    /// LOOPSDONE_SEQSTART short at exhaustion) arm pending_restart,
+    /// executed when the guest clears the matching SEQEND event in
+    /// its refill IRQ — the instant-model stand-in for time between
+    /// buffer plays.
+    fn seqstart(&mut self, sys: &System, n: usize) {
+        self.active_seq = Some(n);
+        self.last_seq = Some(n);
+        self.ev_seqstarted[n] = true;
+        self.fire(sys, 1 << (2 + n));
         self.seq_end(sys, n);
         if self.shorts & (1 << n) != 0 {
             return; // SEQENDn_STOP halted with STOPPED (seq_end set it)
         }
         if n == 0 && self.seq_cnt[1] > 0 {
-            self.seqstart_at(sys, 1, anchor);
+            self.seqstart(sys, 1); // pair: SEQ1 follows SEQ0 automatically
             return;
         }
-        let streaming_seq0 = n == 0 && self.seq_cnt[1] == 0 && self.loopcnt > 0 && (self.shorts & (1 << 2)) != 0;
-        let done = if self.loopcnt == 0 {
-            true
-        } else if streaming_seq0 || n == 1 {
+        let streaming_seq0 = n == 0 && self.seq_cnt[1] == 0 && (self.shorts & (1 << 2)) != 0;
+        if self.loopcnt == 0 {
+            // play-once: done after this (final) sequence
+            if streaming_seq0 || n == 1 {
+                self.loopsdone_fire(sys, 0);
+            } else if n == 0 {
+                // manual play-once SEQ0: LOOPSDONE at completion (legacy)
+                self.ev_loopsdone = true;
+                self.fire(sys, 1 << 7);
+                if self.shorts & (1 << 4) != 0 {
+                    self.active_seq = None;
+                    self.ev_stopped = true;
+                    self.fire(sys, 1 << 1);
+                }
+            }
+            return;
+        }
+        if streaming_seq0 {
             if self.loop_remaining == 0 {
                 self.loop_remaining = self.loopcnt;
             }
             self.loop_remaining -= 1;
-            self.loop_remaining == 0
+            if self.loop_remaining == 0 {
+                self.loopsdone_fire(sys, 0);
+            } else {
+                self.pending_restart = Some(0);
+            }
+        } else if n == 1 {
+            if self.loop_remaining == 0 {
+                self.loop_remaining = self.loopcnt;
+            }
+            self.loop_remaining -= 1;
+            if self.loop_remaining == 0 {
+                self.loopsdone_fire(sys, 0);
+            } else {
+                self.pending_restart = Some(0);
+            }
         } else {
+            // manual pair semantics: SEQ0 (re)loads the count
             self.loop_remaining = self.loopcnt;
-            false
-        };
-        if done {
-            self.loopsdone_fire(sys, anchor);
-        } else if streaming_seq0 || n == 1 {
-            // repetitions remain: hardware replays (streaming SEQ0, or
-            // next pair at SEQ0), anchored at the scheduled end
-            self.seqstart_at(sys, 0, anchor);
         }
     }
-    /// Timed playback pump: fire due PWMPERIODEND edges and complete
-    /// due sequences. Called from tick() (host slice cadence), the
-    /// intra-step tick_pwm hook, and EVENT-register reads (native
-    /// harnesses poll events without host ticks) — never from writes:
-    /// completions cascading inside a guest register-write sequence
-    /// (e.g. mid-tryPull SEQ.PTR programming in the speaker refill
-    /// IRQ) desync streaming drivers' buffer pools. Reads are safe:
-    /// the guest is blocked on the read instruction while completions
-    /// process, and IRQ delivery remains sequential.
-    fn advance(&mut self, sys: &System) {
-        let mut guard = 0u32;
-        while let Some(n) = self.active_seq {
-            let now = instruction_count();
-            let due_end = now.wrapping_sub(self.seq_end_at) < (1u64 << 63);
-            let due_period = now.wrapping_sub(self.next_period_at) < (1u64 << 63);
-            if !due_period && !due_end { break; }
-            self.ev_periodend = true;
-            self.fire(sys, 1 << 6);
-            if due_end {
-                let anchor = self.seq_end_at;
-                self.complete_seq(sys, n, anchor);
-                guard += 1;
-                if guard > 100000 { break; }
-                continue;
-            }
-            let p = self.period_core_ticks();
-            if p == 0 { break; }
-            guard += 1;
-            if guard > 1000 {
-                let skipped = (now.wrapping_sub(self.next_period_at) / p + 1).wrapping_mul(p);
-                self.next_period_at = self.next_period_at.wrapping_add(skipped);
-                break;
-            }
-            self.next_period_at = self.next_period_at.wrapping_add(p);
-        }
-    }
-
 }
 
 /// Instance number (0-3) to slot base address. Unknown instances route to
@@ -363,8 +319,7 @@ impl Peripheral for PwmNrf {
             0x004 => {
                 self.active_seq = None;
                 self.last_seq = None;
-                self.next_period_at = u64::MAX;
-                self.seq_end_at = u64::MAX;
+                self.pending_restart = None;
                 self.ev_stopped = true;
                 self.fire(sys, 1 << 1);
             }
@@ -383,7 +338,22 @@ impl Peripheral for PwmNrf {
             }
             0x104 => if value == 0 { self.ev_stopped = false; }
             0x108 | 0x10C => if value == 0 { self.ev_seqstarted[((offset - 0x108) >> 2) as usize] = false; }
-            0x110 | 0x114 => if value == 0 { self.ev_seqend[((offset - 0x110) >> 2) as usize] = false; }
+            0x110 | 0x114 => {
+                if value == 0 {
+                    let n = ((offset - 0x110) >> 2) as usize;
+                    self.ev_seqend[n] = false;
+                    // Deferred pair/SEQ0 restart: guest IRQ cleared this
+                    // SEQEND after refilling its slot — restart now.
+                    let trigger = match self.pending_restart {
+                        Some(0) => n == 1 || (self.seq_cnt[1] == 0 && n == 0),
+                        _ => false,
+                    };
+                    if trigger {
+                        self.pending_restart = None;
+                        self.seqstart(sys, 0);
+                    }
+                }
+            }
             0x118 => if value == 0 { self.ev_periodend = false; }
             0x11C => if value == 0 { self.ev_loopsdone = false; }
             0x200 => self.shorts = value & 0x1F, // SEQENDn_STOP + LOOPSDONE_*
@@ -405,9 +375,6 @@ impl Peripheral for PwmNrf {
             }
             _ => {}
         }
-    }
-    fn tick(&mut self, sys: &System) {
-        self.advance(sys);
     }
 }
 
@@ -478,37 +445,30 @@ mod tests {
         // NEXTSTEP on idle: no-op.
         sys.p.write(&sys, 0x40021010, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021110, 4), 0, "idle NEXTSTEP silent");
-        // SEQSTART0 (play-once): timed completion (SEQ0.CNT=4, UpDown
-        // TOP=1000 PSC=3: period 64000 core ticks, duration 256000).
+        // SEQSTART0 (play-once): STARTED+END+PERIODEND+LOOPSDONE
+        // (instant completion, task quantum).
         sys.p.write(&sys, 0x40021008, 4, 1);
-        assert_eq!(sys.p.read(&sys, 0x40021118, 4), 0, "timed: no PERIODEND before deadline");
-        // NEXTSTEP on the active sequence: ends one period early.
+        assert_eq!(sys.p.read(&sys, 0x40021118, 4), 1, "PWMPERIODEND");
+        assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 1, "LOOPSDONE play-once");
+        // NEXTSTEP on the active sequence: another period completes.
+        sys.p.write(&sys, 0x40021110, 4, 0);
         sys.p.write(&sys, 0x40021010, 4, 1);
         assert_eq!(sys.p.read(&sys, 0x40021110, 4), 1, "NEXTSTEP ends a period");
-        crate::system::INSTRUCTION_COUNT.fetch_add(400_000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x40021118, 4), 1, "PWMPERIODEND at deadline");
-        assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 1, "LOOPSDONE play-once");
-        // LOOP.CNT=2 with SEQ1 in use: SEQ0 auto-chains to SEQ1 (pair
-        // mode); two timed pairs (512000 core ticks each) drain to
-        // LOOPSDONE autonomously.
+        // LOOP.CNT=2 with SEQ1 in use: SEQSTART0 loads the count and
+        // auto-chains SEQ1 (pair complete, one repetition consumed,
+        // restart deferred to the guest's SEQEND1-clear refill point);
+        // a manual SEQSTART1 drains the final pair to LOOPSDONE.
         sys.p.write(&sys, 0x40021534, 4, 4); // SEQ1.CNT
         sys.p.write(&sys, 0x40021514, 4, 2); // LOOP.CNT
         sys.p.write(&sys, 0x4002111C, 4, 0);
         sys.p.write(&sys, 0x40021008, 4, 1); // SEQSTART0
         assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 0, "loops pending");
-        crate::system::INSTRUCTION_COUNT.fetch_add(400_000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 0, "one pair still to play");
-        crate::system::INSTRUCTION_COUNT.fetch_add(800_000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
+        sys.p.write(&sys, 0x4002100C, 4, 1); // SEQSTART1 (final pair)
         assert_eq!(sys.p.read(&sys, 0x4002111C, 4), 1, "LOOPSDONE after pairs");
         // SEQEND0_STOP short halts with STOPPED.
         sys.p.write(&sys, 0x40021200, 4, 1 << 0); // SHORTS SEQEND0_STOP
         sys.p.write(&sys, 0x40021104, 4, 0);
         sys.p.write(&sys, 0x40021008, 4, 1);
-        crate::system::INSTRUCTION_COUNT.fetch_add(400_000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
         assert_eq!(sys.p.read(&sys, 0x40021104, 4), 1, "STOPPED via short");
         assert!(sys.p.nvic.borrow().has_pending(), "PWM IRQs pend");
         // 2nd run: fresh defaults.
@@ -522,7 +482,6 @@ mod tests {
         // LOOPSDONE_SEQSTART0) must latch LOOPSDONE on the third
         // completion (regression: SEQ0-only completions never counted,
         // so LOOPSDONE never fired for those drivers).
-        let _g = crate::system::lock_boot();
         let sys = test_dummy_system();
         sys.p.write(&sys, 0x4001C500, 4, 1); // PWM0 ENABLE
         sys.p.write(&sys, 0x4001C508, 4, 100); // COUNTERTOP
@@ -530,18 +489,12 @@ mod tests {
         sys.p.write(&sys, 0x4001C534, 4, 0); // SEQ1.CNT=0 (unused)
         sys.p.write(&sys, 0x4001C514, 4, 3); // LOOP.CNT=3
         sys.p.write(&sys, 0x4001C200, 4, 1 << 2); // SHORTS LOOPSDONE_SEQSTART0
-        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0
-        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "rep 0 running: no LOOPSDONE");
-        crate::system::INSTRUCTION_COUNT.fetch_add(1700, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "after rep 1/3: no LOOPSDONE");
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "SEQEND0 at rep 1 deadline");
-        crate::system::INSTRUCTION_COUNT.fetch_add(1700, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "after rep 2/3: no LOOPSDONE");
-        crate::system::INSTRUCTION_COUNT.fetch_add(1700, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "after rep 3/3: LOOPSDONE latched");
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #1
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "1/3 reps: no LOOPSDONE yet");
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #2
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "2/3 reps: no LOOPSDONE yet");
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #3
+        assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "3/3 reps: LOOPSDONE latched");
         // Deferred restart: exhaustion with the streaming short armed
         // restarts the pair when the guest clears SEQEND1 (its refill
         // IRQ point) — the instant-model stand-in for hardware time
@@ -552,22 +505,13 @@ mod tests {
         sys.p.write(&sys, 0x4001C11C, 4, 0); // clear LOOPSDONE
         sys.p.write(&sys, 0x4001C110, 4, 0); // clear SEQEND0
         sys.p.write(&sys, 0x4001C114, 4, 0); // clear SEQEND1 (no pending yet)
-        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes (timed), LOOPSDONE
-        crate::system::INSTRUCTION_COUNT.fetch_add(4000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes, LOOPSDONE, restart pending
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "pair done: LOOPSDONE");
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "pair done: SEQEND0 latched");
-        // Timed restart: the LOOPSDONE short restarted SEQ0 anchored at
-        // the pair end; its SEQEND0 latches only at its own deadline
-        // (pair duration 8 periods * 400 = 3200; SEQ0 deadline +1600).
-        crate::system::INSTRUCTION_COUNT.fetch_add(4000, std::sync::atomic::Ordering::Relaxed);
         sys.p.write(&sys, 0x4001C110, 4, 0); // guest irq clears SEQEND0 (refill slot 0)
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no restart on SEQEND0 clear in pair mode");
-        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1)
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "restart SEQ0 not yet due");
-        crate::system::INSTRUCTION_COUNT.fetch_add(2000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "anchored restart relatches SEQEND0 at deadline");
+        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1) -> restart
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "deferred restart relatches SEQEND0");
     }
     #[test]
     fn freq_hz_from_config_registers() {
@@ -604,7 +548,6 @@ mod tests {
     #[test]
     fn duty_bp_observe_clamp_polarity() {
         // Basis points on OUT0: compare/TOP, clamped; bit15 inverts.
-        let _g = crate::system::lock_boot();
         let sys = test_dummy_system();
         sys.p.write(&sys, 0x4001C500, 4, 1); // PWM0 ENABLE
         sys.p.write(&sys, 0x4001C508, 4, 1000); // COUNTERTOP
