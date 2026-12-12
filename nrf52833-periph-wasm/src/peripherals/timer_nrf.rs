@@ -117,6 +117,7 @@ impl Peripheral for TimerNrf {
             0x140..=0x154 => self.ev_compare[((offset - 0x140) >> 2) as usize] as u32,
             0x200 => self.shorts,
             0x304 => self.intenset,
+            0x308 => self.intenset, // INTENCLR reads back enable state
             0x504 => self.mode,
             0x508 => self.bitmode,
             0x510 => self.prescaler,
