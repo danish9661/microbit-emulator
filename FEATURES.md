@@ -101,7 +101,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## Edge connector
 
 - P0–P20 pin map (`demo/parts/pins.js`) over P0/P1 GPIO. Digital out: host-observed pad state tracks `write_digital` (audit). Digital in: host `gpio_set_input` drives `read_digital` (note CODAL `read_digital()` reconfigures the pin as input, so write→read same-pin is not loopback). PIN_IN reflects pad level (OUT for outputs, line for inputs).
-- ADC: SAADC RESULT EasyDMA + per-channel RESULT latch (`saadc_set_analog_count`). `pin0.read_analog()` with CODAL warm-up read returns counts/16 (audit: 2048 counts → 128). ⏳ **Channel switch pin0→pin1 hangs the guest** (isolated pin1 works and reads the shared DMA source): CODAL channel reconfiguration waits on a SAADC state the single-window model does not complete. Debug probe written (`probe_pinsw.mjs`: SAADC register + trace dump at hang).
+- ADC: SAADC RESULT EasyDMA + per-channel RESULT latch (`saadc_set_analog_count`). `pin0.read_analog()` with CODAL warm-up read returns counts/16 (audit: 2048 counts → 128). **Channel switching pin0→pin1 works in isolation** (probe_pinsw: AN1 completes after pin0): STATUS.BUSY is converting-only (set by SAMPLE, cleared at completion/STOP) and SAMPLE retriggers while a transfer is pending are ignored (silicon), so CODAL's disable spin on BUSY==0 terminates. The long-running audit sequence (continuous PPI scan + mic/audio cells between) still wedges in the same disable spin — BUSY==0 window preempted by the END-handler re-SAMPLE is the remaining hypothesis (audit-context register dump added, rerun pending).
 - PWM: PWM0–3 with host readback gear (`pwm_observe_seq_word`, `pwm_get_duty`, `pwm_get_freq_hz`); duty drives LED models on the wired pin (frontend P164 cells).
 - I2C: TWIM0 (edge, DMA taps + bridge) and TWIM1 (internal sensors, DMA + polling byte path). SPI: SPIM0/2/3 taps with slave models + DMA loopback. UART: UARTE0 console with paced single-slot RXD drip (`EVENTS_RXDRDY` gate + RXD DMA ring mirror) and UARTE TX DMA completion.
 
@@ -132,15 +132,15 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 | Runtime | Image | Status |
 |---|---|---|
 | MakeCode (CODAL) | vendored `demo/firmware/mbcodal-*.hex` presets | ✅ matrix presets (9/9 lit-set exact), arrows/smiley/heart/plot/scroll/rotation. Full TS→hex compile path is frontend-side (Phase 2). |
-| MicroPython | `demo/firmware/micropython-microbit-v2.1.2.hex` (v1.18) | ✅ audit 30/30 gating cells (`run_mpy_audit.mjs`): display, buttons, accel values/tilt/freefall/shake, temperature, pins digital+analog (pin0), radio TX, audio/music `wait=False`, mic `sound_level`, sleep timing, module inventory. XFAILs: `audio.play(wait=True)`, compass `heading()`, pin0→pin1 analog switch (see sections above). |
+| MicroPython | `demo/firmware/micropython-microbit-v2.1.2.hex` (v1.18) | ✅ audit 30/30 gating cells (`run_mpy_audit.mjs`): display, buttons, accel values/tilt/freefall/shake, temperature, pins digital+analog (pin0), radio TX, audio/music `wait=False`, mic `sound_level`, sleep timing, module inventory. XFAILs: `audio.play(wait=True)`, compass `heading()` (see sections above). Pin-switch passes in isolation (probe_pinsw) but wedges in the long-running audit sequence. |
 | CircuitPython | Adafruit CircuitPython **10.3.2**, `microbit_v2` combined hex, <https://downloads.circuitpython.org/bin/microbit_v2/en_US/adafruit-circuitpython-microbit_v2-en_US-10.3.2.combined.hex>, sha256 `8608d187e844af929607b920a7e0376137d1ccec2239c9483cf9c95fa5b8e44c` | ⏳ boots to `Serial console setup` + ANSI clear on UARTE, then waits on USB enumeration (see USB). `_bleio` present in image (string at file offset 344756); REPL/API cells pending boot. |
 | Bare-metal C/C++ (GCC) | `blinky/` proofs | ✅ 21 firmware proofs in cargo suite (BLE conformance/pairing/roles, matrix, DMA, USB, sensors, I2S, NFC…). |
 
 ## Build and mirrors
 
 - Build: `wasm-pack build nrf52833-periph-wasm --target web --out-dir demo/pkg` (also `--out-dir demo/parts/pkg-test-handshake` for the Node test harnesses). Both outputs are the same build.
-- Current engine pkg: `demo/pkg/nrf52833_periph_wasm_bg.wasm` sha256 **`fb4e9262f8b66c090533abd1a7c5c4e469088bc75fabf70b9add9e41fdd115df`** (2026-12-12, branch `test/microbit-engine` — recompute at mirror time).
-- Frontend mirrors (Phase 2, pending): `src/worker/engines/microbit/` glue + `public/wasm/` wasm + `public/vendor/board-engines/microbit/` — to be refreshed byte-identically with sha256 proof table in the integration report.
+- Current engine pkg: `demo/pkg/nrf52833_periph_wasm_bg.wasm` sha256 **`ab35398cd77cffe02179add978eef44a71b198ebfbaed9a98a16f80783be0ea3`** (2026-12-12, branch `test/microbit-engine` @ `27a963f`).
+- Frontend mirrors (refreshed 2026-12-12, `wt-microbit` @ `44fbc0fe`): `src/worker/engines/microbit/` glue + `public/wasm/` wasm + `public/vendor/board-engines/microbit/` — byte-identical (sha256 proof in integration commit; unit pin in `tests/unit/worker/microbit-engine-pair.test.mjs`).
 - Verify: `cargo test --manifest-path nrf52833-periph-wasm/Cargo.toml -- --test-threads=1` (290 tests) · `npm run test:wasm --prefix demo` (handshake, parts, MPY/JS/PY/TS faces, REPL, MPY radio, GPIO examples, MC matrix, MP audit) · `PACE_DUR_MS=60000 PACE_SPEED=1 node demo/parts/ble_lang/run_pace.mjs` (speed gate, wall-paced).
 
 ## Known limitations and remaining work
