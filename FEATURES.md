@@ -22,7 +22,7 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | Speaker / music tones | — | ✅ tones · ⏳ `wait=True` completion |
 | Microphone (PDM) | — | ✅ |
 | Edge connector GPIO | — | ✅ |
-| ADC (SAADC) | — | ✅ (channel-switch ⏳) |
+| ADC (SAADC) | — | ✅ incl. channel switching |
 | PWM | — | ✅ duty/frequency readback |
 | I2C (internal + edge) | — | ✅ |
 | SPI | — | ✅ |
@@ -121,7 +121,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## USB
 
 - USBD device model with EP0 SETUP injection, EPIN/EPOUT/ISO DMA pumps, SOF/RESET/USBEVENT signalling. Owner firmware proofs (`usbdev`, `usbep`) pass in the cargo suite.
-- ⏳ CircuitPython boot stops after `Serial console setup` awaiting USB enumeration (TinyUSB): no EP transfers are staged until the host signals READY/reset and drives enumeration. Host-side enumeration probe (descriptor relay, SET_ADDRESS, SET_CONFIGURATION, CDC line state, REPL bytes over CDC EP) is written (`probe_cp2.mjs`) — run pending.
+- ⏳ CircuitPython boot reaches `Serial console setup` then deliberately resets/halts before enabling USBD (both direct-app and MBR→SD chain boots; SYSRESET-request spin at `0x2900a`, supervisor halt loop at `0x43702`): no EP transfers are staged and USBD.ENABLE never sets, so host enumeration never starts. Host-side enumeration probe (descriptor relay, SET_ADDRESS, SET_CONFIGURATION, CDC line state, REPL bytes over CDC EP) is written (`probe_cp2.mjs`, SYSRESET-aware) — next debug step is tracing the reset caller (SD-enable SVC handling / QSPI custom-instruction JEDEC for filesystem mount are the prime suspects; the engine QSPI model has no CINSTRCONF custom-instruction path yet).
 
 ## Power and clocks
 
@@ -139,7 +139,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## Build and mirrors
 
 - Build: `wasm-pack build nrf52833-periph-wasm --target web --out-dir demo/pkg` (also `--out-dir demo/parts/pkg-test-handshake` for the Node test harnesses). Both outputs are the same build.
-- Current engine pkg: `demo/pkg/nrf52833_periph_wasm_bg.wasm` sha256 **`e46d4a53ec1548d334e2b20744f371f05759fc7c2b3823eaceef42db187b8826`** (2026-12-12, branch `test/microbit-engine` @ `7642108` + uncommitted PWM/audit edits — recompute at mirror time).
+- Current engine pkg: `demo/pkg/nrf52833_periph_wasm_bg.wasm` sha256 **`fb4e9262f8b66c090533abd1a7c5c4e469088bc75fabf70b9add9e41fdd115df`** (2026-12-12, branch `test/microbit-engine` — recompute at mirror time).
 - Frontend mirrors (Phase 2, pending): `src/worker/engines/microbit/` glue + `public/wasm/` wasm + `public/vendor/board-engines/microbit/` — to be refreshed byte-identically with sha256 proof table in the integration report.
 - Verify: `cargo test --manifest-path nrf52833-periph-wasm/Cargo.toml -- --test-threads=1` (290 tests) · `npm run test:wasm --prefix demo` (handshake, parts, MPY/JS/PY/TS faces, REPL, MPY radio, GPIO examples, MC matrix, MP audit) · `PACE_DUR_MS=60000 PACE_SPEED=1 node demo/parts/ble_lang/run_pace.mjs` (speed gate, wall-paced).
 
@@ -147,8 +147,8 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 
 1. **Audio `wait=True` completion** — streaming stall under instant completion; restart variants desync the CODAL speaker buffer pool (evidence above). Owner-layer fix needs a cadence-accurate PWM SEQEND/LOOPSDONE model that keeps the guest's refill interleaving intact.
 2. **Compass `heading()` calibration** — CODAL calibration game never exits under rotating accel+mag drive (125 s virtual probe, fault-free). Next: trace cursor visitation vs `getSample(RAW)` mag polling on the shared DRDY pin; MakeCode heading path as cross-check.
-3. **ADC channel switch pin0→pin1 hangs** — isolated pins work; switching wedges the guest (SAADC reconfiguration state). Debug probe with register/trace dump written.
-4. **CircuitPython boot** — waits on USB enumeration; host enumeration probe written, run pending. `_bleio` reality table, CP API matrix, and CP speed-gate numbers follow boot.
+3. ~~ADC channel switch~~ — **fixed** (SAADC BUSY=converting semantics + retrigger-ignore, `705cf7e`; probe_pinsw AN1 completes, audit cell gating).
+4. **CircuitPython boot** — guest resets/halts before USBD enable in both boot variants (evidence above); `_bleio` reality table, CP API matrix, and CP speed-gate numbers follow boot. Prime suspects: SD SVC enable routing, QSPI JEDEC custom instructions.
 5. **Light-level accuracy** — returns 0 under uniform fill; per-column stimulus needed for a calibrated claim.
 6. **Frontend integration (Phase 2)** — MakeCode compile path (browser pack vs backend), bluetooth/radio two-board cells, CircuitPython env packaging (`code.py` via the MicroPython packaging path), catalog/runner wiring for `circuitpython` env.
 

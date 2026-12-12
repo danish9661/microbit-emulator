@@ -188,6 +188,12 @@ _start:
     ldr r0, =0x40007500
     movs r1, #1
     str r1, [r0]              /* ENABLE */
+    ldr r0, =0x4000762C
+    ldr r1, =0x20001000
+    str r1, [r0]              /* RESULT.PTR */
+    ldr r0, =0x40007630
+    movs r1, #1
+    str r1, [r0]              /* RESULT.MAXCNT=1 (staged conversion: BUSY stays set) */
     ldr r0, =0x40007000
     movs r1, #1
     str r1, [r0]              /* START */
