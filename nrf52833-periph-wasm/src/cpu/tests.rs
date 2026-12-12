@@ -972,6 +972,7 @@ fn nrf_periph2_timers_serial_slave() {
         sys.p.rx_byte(&sys, 0x4000_2000, 0x41);
         // Phase 2: firmware FLUSHRXes through SPIS ACQUIRE, spins END.
         cpu.run(sys, &mut mem, 400_000);
+        eprintln!("DBG phase2 pc={:#x} sp={:#x} stk2={:#x} PWM1 evSEQEND0={} evLOOP={} TOP={} SEQ0CNT={} SAADC_STATUS={} fault={:?}", cpu.regs.r[15], cpu.regs.r[13], mem.read32(cpu.regs.r[13]+8), sys.p.read(&sys, 0x40021110, 4), sys.p.read(&sys, 0x4002111C, 4), sys.p.read(&sys, 0x40021508, 4), sys.p.read(&sys, 0x40021524, 4), sys.p.read(&sys, 0x40007400, 4), cpu.fault);
         let miso = twim::spis_exchange(&sys, &mut mem, 0x4000_3000, &[9, 8, 7]);
         assert_eq!(miso.len(), 3, "spis clocked 3 (run {run})");
         // Phase 3: firmware spins GPIOTE IN0; press the button low->high.
