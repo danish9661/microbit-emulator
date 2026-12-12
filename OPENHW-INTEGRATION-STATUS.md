@@ -85,12 +85,18 @@ by `0ca904b`) and `wt-microbit-eng-c` (`test/microbit-cpboot`, tip
   Full-audit order: 26/33 — cascades from a pre-existing audio-cell heap
   wedge at `audio.play(wait=False)` (reproduced identically on baseline pkg
   `ab35398c…`; heap free-list walk `0x50310`, pc in synth memset `0x57039`).
-- **Pin-switch FIXED long-run**: SAADC BUSY-after-TACQ window (`9208e8a`) +
-  PPI TIMER per-match pulse dispatch (`0ca904b`; register-edge fired once,
-  scan halted, AN1=0 → now AN1 128 audit-context).
+- **Pin-switch FIXED long-run (clean context)**: SAADC BUSY-after-TACQ window
+  (`9208e8a`) + PPI TIMER per-match pulse dispatch (`0ca904b`/`2a8948f`;
+  register-edge fired once, scan halted, AN1=0 → now AN1 128). Audit-minus-
+  audio 33/34 on the final pkg; full-audit pin1 is blocked upstream by the
+  audio ManagedBuffer-pool fault (item 1).
 - **Compass FIXED**: calibration needs all 25 tilt-cursor cells (planar
   drive reaches 16 — probe flaw, not delivery); dwell drive completes,
   HDG Δ90° verified (`4baa114` audit gating cell).
+- **CPU tail-chain rule fixed**: `exception_return` now chains only to a
+  pending exception of priority ≥ the returning handler's (was: any
+  pending, incl. PendSV onto a thread-return frame → fiber-frame unstack;
+  regression `tail_chain_skips_lower_priority_pending`, cpu 125/125).
 - **CircuitPython boots**: banner + idle in chain and direct modes, no
   resets after DFU pair (five measured SVC/MMIO blockers fixed,
   `904748b`–`794092b`); re-confirmed on merged pkg `ee10d9ea…` (banner by
