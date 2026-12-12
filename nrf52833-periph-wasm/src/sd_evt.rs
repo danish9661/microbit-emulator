@@ -79,6 +79,15 @@ pub fn note_sd_enable() {
     })
 }
 
+/// True once firmware's svc16 (sd_softdevice_enable) has been observed
+/// in the thumb dispatch (see note_sd_enable call site). sd_ble uses
+/// this as its real-SoftDevice discriminator: after svc16 the in-flash
+/// SD image owns BLE SVCs; before it (direct-app MP/MC boots, which
+/// never call svc16) the engine S132 model answers.
+pub fn is_enabled() -> bool {
+    with_sd_evt(|s| s.sd_enabled)
+}
+
 /// Observe SD disable / full reset: disarms + drains the queue.
 pub fn reset_sd_evt() {
     with_sd_evt(|s| {

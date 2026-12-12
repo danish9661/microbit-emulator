@@ -1025,6 +1025,10 @@ pub fn reset_for_test() {
     OWNER_SMP_IN.with(|q| q.borrow_mut().clear());
     OWNER_SMP_OUT.with(|q| q.borrow_mut().clear());
     OWNER_SMP_GUEST_LTK.with(|s| s.borrow_mut().clear());
+    // The svc16-observed flag gates handle_svc fall-through to a real
+    // SD image; clear it so a prior boot test's svc16 cannot leak into
+    // model unit tests on the same thread.
+    crate::sd_evt::reset_sd_evt();
 }
 
 impl SdBle {
@@ -1586,18 +1590,20 @@ pub fn handle_svc(
         return Some(owner_dispatch(mem, svc, r));
     }
     // Real-SoftDevice fall-through (Lane C, CircuitPython measured):
-    // when firmware has enabled an in-flash SoftDevice, VTOR points at
-    // its vector table and that image must answer BLE SVCs itself via
-    // raise_sync. CP's S113 numbering/signatures diverge from this
-    // S132 model across the common range (addr set/get 0x6C/0x6D,
-    // vs_add 0x62) and the GATTS range (char_add 0xA3, ...); aliasing
-    // each divergence is unbounded, while the in-flash SD matches its
-    // own firmware by construction. Direct-app MP/MC boots keep
-    // VTOR=0 (SD never enabled, MBR bypassed) and retain this model
-    // and its virtual air. Chain-mode MP/MC would take the real-SD
-    // path instead — noted for the main lane (bench recipes are
-    // direct-app per FEATURES.md).
-    if sys.p.read(sys, 0xE000_ED08, 4) != 0 {
+    // once firmware has enabled an in-flash SoftDevice, that image must
+    // answer BLE SVCs itself via raise_sync. CP's S113 numbering/
+    // signatures diverge from this S132 model across the common range
+    // (addr set/get 0x6C/0x6D, vs_add 0x62) and the GATTS range
+    // (char_add 0xA3, ...); aliasing each divergence is unbounded,
+    // while the in-flash SD matches its own firmware by construction.
+    // Signals (either): svc16 observed (sd_evt flag — CP calls enable
+    // first in both boot modes; direct-app MP/MC never call svc16 and
+    // keep this model + virtual air), or VTOR relocated to the SD
+    // table (measured: CP chain boot keeps VTOR=0 with MBR forwarding,
+    // so the flag is the operative signal there). Chain-mode MP/MC
+    // would take the real-SD path instead — noted for the main lane
+    // (bench recipes are direct-app per FEATURES.md).
+    if crate::sd_evt::is_enabled() || sys.p.read(sys, 0xE000_ED08, 4) != 0 {
         return None;
     }
     if !(0x60..=0xBF).contains(&svc) {
@@ -5437,6 +5443,22 @@ mod tests {
             handle_svc(&sys, &mut mem, SVC_GATTS_SERVICE_ADD, &regs(0x20001000, 0x20002000, 0, 0)),
             None,
             "VTOR!=0: real SD handles GATTS too"
+        );
+        // Operative CP signal (measured: chain boot keeps VTOR=0, MBR
+        // forwards): observed svc16 arms the fall-through.
+        reset_for_test();
+        crate::sd_evt::note_sd_enable();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            None,
+            "svc16 observed: real SD handles ble_enable"
+        );
+        crate::sd_evt::reset_sd_evt();
+        sys.p.write(&sys, 0xE000_ED08, 4, 0); // clear VTOR from above too
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "flag+VTOR cleared: model answers again"
         );
     }
 
