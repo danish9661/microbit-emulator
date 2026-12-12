@@ -112,7 +112,14 @@ impl Peripheral for RtcNrf {
             0x104 => self.ev_ovrflw as u32,
             0x140..=0x14C => self.ev_compare[((offset - 0x140) >> 2) as usize] as u32,
             0x304 => self.intenset,
+            // INTENCLR/EVTENCLR read back the enable state (Nordic PS:
+            // the CLR registers mirror the same bits). SD's RTC handler
+            // tests COMPARE enables via INTENCLR readback; returning 0
+            // there made it skip clock-tick handling forever (measured
+            // Lane C: CP stuck in SD idle, CMP1_EVT never cleared).
+            0x308 => self.intenset,
             0x340 => self.evten,
+            0x348 => self.evten,
             0x504 => self.counter,
             0x508 => self.prescaler,
             0x540..=0x54C => self.cc[((offset - 0x540) >> 2) as usize],
@@ -162,6 +169,24 @@ mod tests {
         assert_eq!(r.read(&sys, 0x100), 1, "TICK set");
         assert!(r.read(&sys, 0x504) >= 1, "counter advanced");
     }
+    #[test]
+    fn intenclr_reads_back_enable_state() {
+        // INTENCLR (0x308) / EVTENCLR (0x348) read as the current
+        // enable bits on silicon. SD's RTC handler branches on the
+        // INTENCLR readback to decide COMPARE handling (measured
+        // Lane C: returning 0 there wedged CP in SD idle forever).
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut r = RtcNrf::new("RTC0").unwrap();
+        r.write(&sys, 0x304, (1 << 17) | (1 << 16)); // INTENSET COMPARE0+1
+        assert_eq!(r.read(&sys, 0x304), 0x30000, "INTENSET readback");
+        assert_eq!(r.read(&sys, 0x308), 0x30000, "INTENCLR readback mirrors state");
+        r.write(&sys, 0x308, 1 << 17); // INTENCLR COMPARE1
+        assert_eq!(r.read(&sys, 0x308), 0x10000, "CLR write drops the bit");
+        r.write(&sys, 0x344, 1 << 16); // EVTENSET COMPARE0
+        assert_eq!(r.read(&sys, 0x348), 0x10000, "EVTENCLR readback mirrors state");
+    }
+
     #[test]
     fn compare_match_fires_irq_and_ovrflw_wraps() {
         // COMPARE path: CC0=2, INTEN COMPARE0 (bit 16), ISER IRQ 11.

@@ -287,6 +287,7 @@ impl Peripheral for ClockPower {
             0x128 => self.events_ctstarted as u32,
             0x12C => self.events_ctstopped as u32,
             0x304 => self.intenset,
+            0x308 => self.intenset, // INTENCLR reads back enable state
             0x400 => crate::system::resetreas(),
             0x408 => self.hfclk_running as u32,
             0x40C => if self.hfclk_running { 0x0001_0001 } else { 0 },

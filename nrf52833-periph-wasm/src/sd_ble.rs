@@ -790,6 +790,9 @@ pub struct SdBle {
     attrs: Vec<Attr>,
     next_handle: u16,
     vs_uuids: Vec<u8>,
+    /// Vendor-UUID registry by 128-bit value (CP/S113 vs_add dedup +
+    /// decode lookup): bytes -> assigned type id (2,3,...).
+    vs_map: Vec<([u8; 16], u8)>,
     batt_level: u8,
     conns: Vec<Conn>,
     next_conn: u16,
@@ -866,6 +869,7 @@ impl SdBle {
             attrs: Vec::new(),
             next_handle: 0x10,
             vs_uuids: Vec::new(),
+            vs_map: Vec::new(),
             batt_level: 87,
             conns: Vec::new(),
             next_conn: BRIDGE_CONN_HANDLE,
@@ -1021,6 +1025,10 @@ pub fn reset_for_test() {
     OWNER_SMP_IN.with(|q| q.borrow_mut().clear());
     OWNER_SMP_OUT.with(|q| q.borrow_mut().clear());
     OWNER_SMP_GUEST_LTK.with(|s| s.borrow_mut().clear());
+    // The svc16-observed flag gates handle_svc fall-through to a real
+    // SD image; clear it so a prior boot test's svc16 cannot leak into
+    // model unit tests on the same thread.
+    crate::sd_evt::reset_sd_evt();
 }
 
 impl SdBle {
@@ -1569,7 +1577,7 @@ impl SdBle {
 /// raise_sync. Zero behavior change when BLE is idle (one range
 /// compare + one enable check per SVC).
 pub fn handle_svc(
-    _sys: &System,
+    sys: &System,
     mem: &mut dyn Memory,
     svc: u8,
     r: &[u32; 13],
@@ -1580,6 +1588,23 @@ pub fn handle_svc(
     // is unchanged — these numbers are outside that range by design.
     if (SVC_OWNER_SMP_PDU_TAKE..=SVC_OWNER_SMP_STORE_LTK).contains(&svc) {
         return Some(owner_dispatch(mem, svc, r));
+    }
+    // Real-SoftDevice fall-through (Lane C, CircuitPython measured):
+    // once firmware has enabled an in-flash SoftDevice, that image must
+    // answer BLE SVCs itself via raise_sync. CP's S113 numbering/
+    // signatures diverge from this S132 model across the common range
+    // (addr set/get 0x6C/0x6D, vs_add 0x62) and the GATTS range
+    // (char_add 0xA3, ...); aliasing each divergence is unbounded,
+    // while the in-flash SD matches its own firmware by construction.
+    // Signals (either): svc16 observed (sd_evt flag — CP calls enable
+    // first in both boot modes; direct-app MP/MC never call svc16 and
+    // keep this model + virtual air), or VTOR relocated to the SD
+    // table (measured: CP chain boot keeps VTOR=0 with MBR forwarding,
+    // so the flag is the operative signal there). Chain-mode MP/MC
+    // would take the real-SD path instead — noted for the main lane
+    // (bench recipes are direct-app per FEATURES.md).
+    if crate::sd_evt::is_enabled() || sys.p.read(sys, 0xE000_ED08, 4) != 0 {
+        return None;
     }
     if !(0x60..=0xBF).contains(&svc) {
         return None;
@@ -1631,6 +1656,24 @@ fn dispatch(mem: &mut dyn Memory, s: &mut SdBle, svc: u8, r: &[u32; 13]) -> Opti
             Err(BLE_ERROR_NOT_ENABLED)
         }
     }
+    fn read128(mem: &mut dyn Memory, p: u32) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = mem.read8(p.wrapping_add(i as u32));
+        }
+        b
+    }
+    /// Bluetooth SIG base UUID in LE memory order
+    /// (0000xxxx-0000-1000-8000-00805F9B34FB): fixed bytes with the
+    /// 16-bit alias at offset 12. CP decode16 discriminator uses this.
+    fn sig_base_alias(b: &[u8; 16]) -> Option<u16> {
+        const TPL: [u8; 12] = [0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00];
+        if b[0..12] == TPL && b[14] == 0 && b[15] == 0 {
+            Some((b[12] as u16) | ((b[13] as u16) << 8))
+        } else {
+            None
+        }
+    }
     match svc {
         // ---- common ----
         x if x == SVC_BLE_ENABLE => {
@@ -1676,6 +1719,31 @@ fn dispatch(mem: &mut dyn Memory, s: &mut SdBle, svc: u8, r: &[u32; 13]) -> Opti
             Some(s.evt_get(mem, dest, p_len))
         }
         x if x == SVC_BLE_TX_PACKET_COUNT_GET => {
+            // CP/S113 numbering discriminator (measured Lane C): S113
+            // has no TX_PACKET_COUNT_GET; its SVC 0x62 is
+            // sd_ble_uuid_vs_add(*uuid128, *type) — CP's helper copies
+            // a 16-byte UUID to the stack and calls svc62(sp, out)
+            // (caller 0x4b11e). A RAM r0 cannot be a conn handle, so
+            // shape decides; S132 tx_packet_count (small handle) is
+            // untouched. Vs_add dedups by UUID bytes like silicon.
+            if is_ram(r[0]) {
+                let (p_uuid, p_type) = (r[0], r[1]);
+                if !is_ram(p_type) {
+                    return Some(NRF_ERROR_INVALID_ADDR);
+                }
+                let bytes = read128(mem, p_uuid);
+                let t = match s.vs_map.iter().find(|(u, _)| *u == bytes) {
+                    Some((_, t)) => *t,
+                    None => {
+                        let t = UUID_TYPE_VENDOR_BEGIN + s.vs_uuids.len() as u8;
+                        s.vs_uuids.push(t);
+                        s.vs_map.push((bytes, t));
+                        t
+                    }
+                };
+                mem.write8(p_type, t);
+                return Some(NRF_SUCCESS);
+            }
             // (conn, *count): per-link free packet budget.
             if require_enabled(s).is_err() {
                 return Some(BLE_ERROR_NOT_ENABLED);
@@ -1691,13 +1759,42 @@ fn dispatch(mem: &mut dyn Memory, s: &mut SdBle, svc: u8, r: &[u32; 13]) -> Opti
             Some(NRF_SUCCESS)
         }
         x if x == SVC_BLE_UUID_VS_ADD => {
+            // CP/S113 discriminator (same shift as 0x62): SVC 0x63 is
+            // sd_ble_uuid_decode(len=16, *le16, *ble_uuid) there. A
+            // 16-byte length in r0 cannot be a uuid128 pointer, so
+            // shape decides; S132 vs_add (RAM r0) is untouched.
+            if r[0] == 16 && is_ram(r[1]) && is_ram(r[2]) {
+                let (p_le, p_uuid) = (r[1], r[2]);
+                let bytes = read128(mem, p_le);
+                if let Some(alias) = sig_base_alias(&bytes) {
+                    write_u16_le(mem, p_uuid, alias);
+                    mem.write8(p_uuid.wrapping_add(2), UUID_TYPE_BLE);
+                    return Some(NRF_SUCCESS);
+                }
+                return Some(match s.vs_map.iter().find(|(u, _)| *u == bytes) {
+                    Some((_, t)) => {
+                        write_u16_le(mem, p_uuid, 0);
+                        mem.write8(p_uuid.wrapping_add(2), *t);
+                        NRF_SUCCESS
+                    }
+                    None => NRF_ERROR_NOT_FOUND,
+                });
+            }
             // (*uuid128, *type): hand out vendor type ids from 2 up.
             let (p_uuid, p_type) = (r[0], r[1]);
             if !is_ram(p_uuid) || !is_ram(p_type) {
                 return Some(NRF_ERROR_INVALID_ADDR);
             }
-            let t = UUID_TYPE_VENDOR_BEGIN + s.vs_uuids.len() as u8;
-            s.vs_uuids.push(t);
+            let bytes = read128(mem, p_uuid);
+            let t = match s.vs_map.iter().find(|(u, _)| *u == bytes) {
+                Some((_, t)) => *t,
+                None => {
+                    let t = UUID_TYPE_VENDOR_BEGIN + s.vs_uuids.len() as u8;
+                    s.vs_uuids.push(t);
+                    s.vs_map.push((bytes, t));
+                    t
+                }
+            };
             mem.write8(p_type, t);
             Some(NRF_SUCCESS)
         }
@@ -1756,13 +1853,63 @@ fn dispatch(mem: &mut dyn Memory, s: &mut SdBle, svc: u8, r: &[u32; 13]) -> Opti
             if require_enabled(s).is_err() {
                 return Some(BLE_ERROR_NOT_ENABLED);
             }
+            // Reply pointer (r1) must be RAM when present (silicon
+            // dereferences it); NULL keeps the legacy ack behaviour.
+            let p_reply = r[1];
+            if p_reply != 0 && !is_ram(p_reply) {
+                return Some(NRF_ERROR_INVALID_ADDR);
+            }
             let conn = r[0] as u16;
-            if s.check_conn(conn).is_err() {
+            // Silicon validates the handle against its allocated range
+            // (handles are pre-allocated at sd_ble_enable), not against
+            // live links: CircuitPython's ble_stack_init replies with
+            // handle 2 immediately after enable, before any connection
+            // exists, and real S113 accepts it (measured Lane C: engine
+            // check_conn returned 0x3002 there -> CP gc_alloc reset).
+            // Accept live/down-allocated handles, the common-pool
+            // INVALID handle, and the low allocated range; refuse only
+            // never-allocated large handles.
+            let allocated = conn == BLE_CONN_HANDLE_INVALID
+                || s.conn(conn).is_some()
+                || s.conns.iter().any(|c| c.handle == conn)
+                || conn < 32;
+            if !allocated {
                 return Some(BLE_ERROR_INVALID_CONN_HANDLE);
             }
             Some(NRF_SUCCESS)
         }
         x if x == SVC_BLE_OPT_SET || x == SVC_BLE_OPT_GET => Some(NRF_SUCCESS),
+        // CircuitPython's SoftDevice (S113 v7 numbering, measured in the
+        // CP image): sd_ble_gap_address_set/get live at SVC 0x6C/0x6D
+        // with a single pointer argument (the S132 v6 pair at
+        // 0x70/0x71 takes (cycle_mode, *addr) / (*addr)). CP's wrappers
+        // pack/unpack a 7-byte ble_gap_addr_t at sp and pass r0=sp
+        // (callers 0x2cdc6 / 0x2fce4); engine returned NOT_SUPPORTED
+        // for reserved 0x6D -> CP ble init reset. Alias both numbers;
+        // S132-numbered firmware never calls 0x6C/0x6D.
+        x if x == 0x6C => {
+            // (*addr as r0): store our address for CONNECTED.
+            let p = r[0];
+            if !is_ram(p) {
+                return Some(NRF_ERROR_INVALID_ADDR);
+            }
+            for i in 0..6u32 {
+                s.own_addr[i as usize] = mem.read8(p.wrapping_add(1 + i));
+            }
+            Some(NRF_SUCCESS)
+        }
+        x if x == 0x6D => {
+            // (*addr as r0): type byte + 6 address bytes.
+            let p = r[0];
+            if !is_ram(p) {
+                return Some(NRF_ERROR_INVALID_ADDR);
+            }
+            mem.write8(p, 1); // type: random static
+            for i in 0..6u32 {
+                mem.write8(p.wrapping_add(1 + i), s.own_addr[i as usize]);
+            }
+            Some(NRF_SUCCESS)
+        }
         // ---- GAP ----
         x if x == SVC_GAP_ADDRESS_SET => {
             // (cycle_mode r0, *addr r1): store our address for CONNECTED.
@@ -4040,9 +4187,10 @@ mod tests {
         assert_eq!(handle_svc(&sys, &mut mem, 0x59, &[0u32; 13]), None, "outside BLE range");
         // ble_ranges.h rule: unallocated numbers INSIDE the ranges are
         // claimed, not faulted — NOT_ENABLED while down, NOT_SUPPORTED
-        // once up (reserved 0x6C, GAP tail 0x8F, GATTC tail 0x9A,
-        // GATTS tail 0xAD, L2CAP tail 0xB3).
-        for svc in [0x6Cu8, 0x8F, 0x9A, 0xAD, 0xB3] {
+        // once up (GAP tail 0x8F, GATTC tail 0x9A, GATTS tail 0xAD,
+        // L2CAP tail 0xB3). 0x6C left this list when it became the
+        // v7-numbering address-set alias (gap_address_v7_numbers_alias).
+        for svc in [0x8Fu8, 0x9A, 0xAD, 0xB3] {
             assert_eq!(
                 handle_svc(&sys, &mut mem, svc, &[0u32; 13]),
                 Some(BLE_ERROR_NOT_ENABLED),
@@ -4068,7 +4216,7 @@ mod tests {
         assert!(is_enabled());
         assert_eq!(mem.read32(0x20001000), 0x2000_2000, "app RAM floor");
         // Same unallocated numbers now answer NOT_SUPPORTED (up).
-        for svc in [0x6Cu8, 0x8F, 0x9A, 0xAD, 0xB3] {
+        for svc in [0x8Fu8, 0x9A, 0xAD, 0xB3] {
             assert_eq!(
                 handle_svc(&sys, &mut mem, svc, &[0u32; 13]),
                 Some(NRF_ERROR_NOT_SUPPORTED),
@@ -5135,6 +5283,182 @@ mod tests {
         assert_eq!(
             handle_svc(&sys, &mut mem, SVC_BLE_EVT_GET, &regs(0x20003000, 0x20003FF0, 0, 0)),
             Some(NRF_ERROR_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn user_mem_reply_accepts_prestaged_handle() {
+        // CircuitPython ble_stack_init (measured Lane C): sd_ble_enable
+        // then sd_ble_user_mem_reply(2, reply) before any link exists;
+        // real S113 accepts (allocated-range handle). Engine used to
+        // require a live link -> 0x3002 -> CP reset loop at boot.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x20001000, 0, 0)),
+            Some(BLE_ERROR_NOT_ENABLED),
+            "reply before enable refused"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x20001000, 0, 0)),
+            Some(NRF_SUCCESS),
+            "pre-staged handle 2 accepted at init (CP ble_stack_init)"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(0x1234, 0x20001000, 0, 0)),
+            Some(BLE_ERROR_INVALID_CONN_HANDLE),
+            "never-allocated large handle refused"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_USER_MEM_REPLY, &regs(2, 0x1000, 0, 0)),
+            Some(NRF_ERROR_INVALID_ADDR),
+            "non-RAM reply pointer refused"
+        );
+    }
+
+    #[test]
+    fn gap_address_v7_numbers_alias() {
+        // CP (S113 v7 numbering): address set/get at SVC 0x6C/0x6D with
+        // a single pointer arg (measured: CP wrappers pack/unpack a
+        // 7-byte ble_gap_addr_t at sp, callers 0x2cdc6/0x2fce4).
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        // Pack {type=1, addr=11 22 33 44 55 66} at 0x20001000, set via 0x6C.
+        mem.write8(0x20001000, 1);
+        for (i, b) in [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66].iter().enumerate() {
+            mem.write8(0x20001001 + i as u32, *b);
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x6C, &regs(0x20001000, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "v7 address_set (0x6C, single ptr arg)"
+        );
+        // Get via 0x6D into a cleared buffer; bytes round-trip.
+        for i in 0..7u32 {
+            mem.write8(0x20002000 + i, 0);
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x6D, &regs(0x20002000, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "v7 address_get (0x6D, single ptr arg)"
+        );
+        assert_eq!(mem.read8(0x20002000), 1, "type: random static");
+        for (i, b) in [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66].iter().enumerate() {
+            assert_eq!(mem.read8(0x20002001 + i as u32), *b, "addr[{i}] round-trips");
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x6D, &regs(0x1000, 0, 0, 0)),
+            Some(NRF_ERROR_INVALID_ADDR),
+            "non-RAM out pointer refused"
+        );
+    }
+
+    #[test]
+    fn cp_s113_common_numbering_discriminators() {
+        // Measured Lane C (CP boot): svc0x62 with RAM r0 is vs_add
+        // (16B UUID in, type byte out; same UUID dedups to same type),
+        // svc0x63 with r0==16 is decode16. S132 shapes (small conn
+        // handle at 0x62) keep their original meaning.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        // Vendor UUID128 bytes at 0x20001000.
+        let vendor: [u8; 16] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F];
+        for (i, b) in vendor.iter().enumerate() {
+            mem.write8(0x20001000 + i as u32, *b);
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x62, &regs(0x20001000, 0x20002000, 0, 0)),
+            Some(NRF_SUCCESS),
+            "svc62 RAM-ptr form = vs_add"
+        );
+        assert_eq!(mem.read8(0x20002000), UUID_TYPE_VENDOR_BEGIN, "first vendor type");
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x62, &regs(0x20001000, 0x20002001, 0, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(mem.read8(0x20002001), UUID_TYPE_VENDOR_BEGIN, "same UUID dedups to same type");
+        // decode16 of the vendor UUID via svc0x63 len form.
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x63, &regs(16, 0x20001000, 0x20003000, 0)),
+            Some(NRF_SUCCESS),
+            "svc63 len16 form = decode16"
+        );
+        assert_eq!(mem.read8(0x20003002), UUID_TYPE_VENDOR_BEGIN, "decode finds vs type");
+        // SIG-base alias decodes as BLE type with the 16-bit alias.
+        let sig: [u8; 16] = [0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x0D, 0x18, 0x00, 0x00];
+        for (i, b) in sig.iter().enumerate() {
+            mem.write8(0x20001000 + i as u32, *b);
+        }
+        assert_eq!(
+            handle_svc(&sys, &mut mem, 0x63, &regs(16, 0x20001000, 0x20003000, 0)),
+            Some(NRF_SUCCESS)
+        );
+        assert_eq!(mem.read16(0x20003000), 0x180D, "SIG alias at +12");
+        assert_eq!(mem.read8(0x20003002), UUID_TYPE_BLE, "SIG type");
+        // S132 tx_packet_count form (small handle) unaffected: no link
+        // up -> INVALID_STATE from check_conn, not vs_add.
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_TX_PACKET_COUNT_GET, &regs(7, 0x20002000, 0, 0)),
+            Some(NRF_ERROR_INVALID_STATE),
+            "small-handle 0x62 keeps tx_packet_count semantics"
+        );
+    }
+
+    #[test]
+    fn real_sd_vtor_falls_through() {
+        // VTOR=0 (direct-app): model answers. VTOR!=0 (in-flash SD
+        // enabled, CP chain/direct-after-enable): fall through to the
+        // real SD image via raise_sync (None here).
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "VTOR=0: model answers ble_enable"
+        );
+        reset_for_test();
+        sys.p.write(&sys, 0xE000_ED08, 4, 0x1000); // SCB->VTOR = SD base
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            None,
+            "VTOR!=0: real SD image handles ble_enable"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_GATTS_SERVICE_ADD, &regs(0x20001000, 0x20002000, 0, 0)),
+            None,
+            "VTOR!=0: real SD handles GATTS too"
+        );
+        // Operative CP signal (measured: chain boot keeps VTOR=0, MBR
+        // forwards): observed svc16 arms the fall-through.
+        reset_for_test();
+        crate::sd_evt::note_sd_enable();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            None,
+            "svc16 observed: real SD handles ble_enable"
+        );
+        crate::sd_evt::reset_sd_evt();
+        sys.p.write(&sys, 0xE000_ED08, 4, 0); // clear VTOR from above too
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "flag+VTOR cleared: model answers again"
         );
     }
 
