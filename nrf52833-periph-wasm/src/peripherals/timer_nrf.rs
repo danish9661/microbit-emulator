@@ -27,6 +27,12 @@ pub struct TimerNrf {
     intenset: u32,
     shorts: u32,
     last_tick: u64,
+    /// Per-CC compare-match pulse counter. Silicon PPI is triggered by
+    /// the event *signal* (one pulse per match), independent of the
+    /// EVENTS_COMPARE latch staying set until SW clears it; PPI reads
+    /// this counter (compare_pulses_at) instead of the register level
+    /// for TIMER COMPARE endpoints. Polling guests still see the latch.
+    cmp_pulses: [u64; 6],
     /// Sub-step remainder in core ticks (< divider). The old advance
     /// truncated `elapsed >> shift` and updated last_tick first, so the
     /// remainder was discarded on EVERY call (pace drift that grew with
@@ -48,6 +54,7 @@ impl TimerNrf {
             irq, running: false, counter: 0, cc: [0; 6],
             ev_compare: [false; 6], prescaler: 0, bitmode: 3, mode: 0,
             intenset: 0, shorts: 0, last_tick: instruction_count(), frac: 0,
+            cmp_pulses: [0; 6],
         }))
     }
     fn mask(&self) -> u32 {
@@ -61,6 +68,7 @@ impl TimerNrf {
         for i in 0..6 {
             if self.counter == (self.cc[i] & mask) {
                 self.ev_compare[i] = true;
+                self.cmp_pulses[i] += 1;
                 if self.intenset & (1 << (16 + i)) != 0 {
                     sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
                 }
@@ -107,6 +115,26 @@ impl TimerNrf {
             if !self.running { break; } // STOP shortcut halted mid-pump
         }
     }
+}
+
+/// Compare-match pulse count for a TIMER EVENTS_COMPARE[n] address
+/// (PPI endpoint decode): Some(count) when `eep` is a TIMER COMPARE
+/// event register, None otherwise. try_borrow_mut (P108 family: PPI
+/// tick holds the PPI borrow while probing timers; drop on contention).
+pub fn compare_pulses_at(sys: &System, eep: u32) -> Option<u64> {
+    let base = eep & !0xFFF;
+    let offset = eep - base;
+    if !(0x140..=0x154).contains(&offset) || (offset - 0x140) % 4 != 0 {
+        return None;
+    }
+    let idx = ((offset - 0x140) >> 2) as usize;
+    for slot in &sys.p.peripherals {
+        if slot.start == base {
+            let mut b = slot.peripheral.try_borrow_mut().ok()?;
+            return b.as_any_mut().downcast_mut::<TimerNrf>().map(|t| t.cmp_pulses[idx]);
+        }
+    }
+    None
 }
 
 impl Peripheral for TimerNrf {
@@ -175,6 +203,28 @@ mod tests {
         assert_eq!(t.read(&sys, 0x140), 1, "COMPARE0 set");
         t.write(&sys, 0x140, 0);
         assert_eq!(t.read(&sys, 0x140), 0, "clear by write-0");
+    }
+    #[test]
+    fn compare_pulses_count_matches_while_event_latched() {
+        // Silicon PPI sees one pulse per match even though
+        // EVENTS_COMPARE0 stays latched set (no SW clear); the pulse
+        // counter increments per match while the register reads 1.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        // System-registered TIMER0 @0x40008000 (pulse helper reads slots).
+        sys.p.write(&sys, 0x40008510, 4, 0); // prescaler 0
+        sys.p.write(&sys, 0x40008508, 4, 3); // 32-bit
+        sys.p.write(&sys, 0x40008540, 4, 2); // CC0=2
+        sys.p.write(&sys, 0x40008200, 4, 1 << 0); // SHORTS COMPARE0_CLEAR (periodic)
+        sys.p.write(&sys, 0x40008000, 4, 1); // START
+        for _ in 0..3 {
+            crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+            sys.tick();
+        }
+        assert_eq!(sys.p.read(&sys, 0x40008140, 4), 1, "event latch stays set (never cleared)");
+        let p = compare_pulses_at(&sys, 0x40008140).expect("TIMER0 COMPARE0 endpoint");
+        assert!(p >= 3, "one pulse per match, got {p}");
+        assert_eq!(compare_pulses_at(&sys, 0x40007104), None, "SAADC END is not a timer endpoint");
     }
     #[test]
     fn capture_snapshots_counter() {
