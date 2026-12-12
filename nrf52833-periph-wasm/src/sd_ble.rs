@@ -1573,7 +1573,7 @@ impl SdBle {
 /// raise_sync. Zero behavior change when BLE is idle (one range
 /// compare + one enable check per SVC).
 pub fn handle_svc(
-    _sys: &System,
+    sys: &System,
     mem: &mut dyn Memory,
     svc: u8,
     r: &[u32; 13],
@@ -1584,6 +1584,21 @@ pub fn handle_svc(
     // is unchanged — these numbers are outside that range by design.
     if (SVC_OWNER_SMP_PDU_TAKE..=SVC_OWNER_SMP_STORE_LTK).contains(&svc) {
         return Some(owner_dispatch(mem, svc, r));
+    }
+    // Real-SoftDevice fall-through (Lane C, CircuitPython measured):
+    // when firmware has enabled an in-flash SoftDevice, VTOR points at
+    // its vector table and that image must answer BLE SVCs itself via
+    // raise_sync. CP's S113 numbering/signatures diverge from this
+    // S132 model across the common range (addr set/get 0x6C/0x6D,
+    // vs_add 0x62) and the GATTS range (char_add 0xA3, ...); aliasing
+    // each divergence is unbounded, while the in-flash SD matches its
+    // own firmware by construction. Direct-app MP/MC boots keep
+    // VTOR=0 (SD never enabled, MBR bypassed) and retain this model
+    // and its virtual air. Chain-mode MP/MC would take the real-SD
+    // path instead — noted for the main lane (bench recipes are
+    // direct-app per FEATURES.md).
+    if sys.p.read(sys, 0xE000_ED08, 4) != 0 {
+        return None;
     }
     if !(0x60..=0xBF).contains(&svc) {
         return None;
@@ -5394,6 +5409,34 @@ mod tests {
             handle_svc(&sys, &mut mem, SVC_BLE_TX_PACKET_COUNT_GET, &regs(7, 0x20002000, 0, 0)),
             Some(NRF_ERROR_INVALID_STATE),
             "small-handle 0x62 keeps tx_packet_count semantics"
+        );
+    }
+
+    #[test]
+    fn real_sd_vtor_falls_through() {
+        // VTOR=0 (direct-app): model answers. VTOR!=0 (in-flash SD
+        // enabled, CP chain/direct-after-enable): fall through to the
+        // real SD image via raise_sync (None here).
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "VTOR=0: model answers ble_enable"
+        );
+        reset_for_test();
+        sys.p.write(&sys, 0xE000_ED08, 4, 0x1000); // SCB->VTOR = SD base
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_ENABLE, &regs(0, 0, 0, 0)),
+            None,
+            "VTOR!=0: real SD image handles ble_enable"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_GATTS_SERVICE_ADD, &regs(0x20001000, 0x20002000, 0, 0)),
+            None,
+            "VTOR!=0: real SD handles GATTS too"
         );
     }
 
