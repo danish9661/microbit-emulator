@@ -48,7 +48,16 @@ pub fn handle_svc(svc: u8, r: &[u32; 13], mem: &mut dyn Memory) -> Option<u32> {
             let src = r[2];
             let words = r[3];
             if words == 0 || words > FLASH_PAGE_SIZE / 4 || dst & 3 != 0 || src & 3 != 0 || dst >= 0x0008_0000 || dst < 0x0006_d000 || dst >= 0x0007_3000 {
-                return Some(NRF_SUCCESS); // unrelated MBR SVC with same number
+                // Not an MBR flash write: do not claim the number.
+                // SVC 0x12 is ALSO sd_softdevice_is_enabled (SDM base
+                // 0x10 + 2), whose handler sits AFTER this one in the
+                // thumb dispatch; returning Some(SUCCESS) here starved
+                // it of the out-byte write forever (CP ble_stack_init's
+                // second is_enabled probe read 0, re-issued enable,
+                // real SD answered INVALID_STATE -> reset loop).
+                // Genuine MBR flash writes pass the shape check above;
+                // anything else falls through to is_enabled/raise_sync.
+                return None;
             }
             let was_open = crate::system::nvmc_write_open();
             crate::system::nvmc_set_write_open(true);
@@ -132,6 +141,30 @@ mod tests {
         assert_eq!(handle_svc(SVC_FLASH_WRITE, &svc_regs(0x2000_5000, 0x2000_1000, 1), &mut mem), Some(NRF_ERROR_INVALID_ADDR));
         assert_eq!(handle_svc(SVC_FLASH_WRITE, &svc_regs(0x0007_4000, 0x2000_1000, 0), &mut mem), Some(NRF_ERROR_INVALID_LENGTH));
         assert_eq!(mem.read32(0x0007_4000), 0x7856_3400);
+    }
+
+    #[test]
+    fn mbr_svc12_falls_through_when_not_flash_shape() {
+        // SVC 0x12 collides: MBR flash write vs sd_softdevice_is_enabled.
+        // CP's is_enabled probe (r1/r2/r3 stale, out-ptr in r0) must NOT
+        // be claimed here — Some(SUCCESS) starved handle_is_enabled of
+        // its out-byte write (Lane C boot trace: second ble_stack_init
+        // re-enabled an enabled SD -> error 8 -> gc_alloc reset).
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        assert_eq!(
+            handle_svc(SVC_MBR_FLASH_WRITE, &svc_regs(0x2000_1000, 1, 0), &mut mem),
+            None,
+            "is_enabled-shaped call falls through to sd_evt handler"
+        );
+        // Genuine MBR/DAL flash write shape still claimed + programmed.
+        mem.load(&[0xff; 16], 0x0006_e000);
+        mem.load(&[0x78, 0x56, 0x34, 0x12], 0x2000_1000);
+        let mut r = [0u32; 13];
+        r[1] = 0x0006_e000; // dst
+        r[2] = 0x2000_1000; // src
+        r[3] = 1; // words
+        assert_eq!(handle_svc(SVC_MBR_FLASH_WRITE, &r, &mut mem), Some(0));
+        assert_eq!(mem.read32(0x0006_e000), 0x1234_5678);
     }
 
     #[test]
