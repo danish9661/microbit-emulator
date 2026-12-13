@@ -596,12 +596,34 @@ impl Cpu {
             self.raise_sync(sys, mem, Self::usage_target(sys));
             return self.fault.is_none();
         }
-        // Unstack from the bank selected by EXC_RETURN (using CURRENT bank
-        // values — a PendSV task switch updates PSP mid-handler). The FP
-        // variants (ED/E9) select the same bank as their FType=1 twins;
-        // F1/E1 always unstack from MSP (handler mode runs on MSP).
+        // Unstack from the bank selected by EXC_RETURN. PSP returns use
+        // the PSP bank (a PendSV task switch updates PSP mid-handler via
+        // MSR, and the handler stack is MSP, so the bank stays exact).
+        // MSP/handler returns unstack from CURRENT r13: the handler runs
+        // on MSP, and at the return instruction (pop-pc/bx lr) r13 is
+        // back at the frame base. The msp BANK mirror must not be used:
+        // it is only synced in thread mode, so a nested take/return pair
+        // inside the handler leaves it at the nested frame's SP — the
+        // outer return would unstack handler locals as the thread frame
+        // (measured: CODAL speaker IRQ33 preempted by IRQ2/RTC0, outer
+        // return resumed into a heap ManagedBuffer, PC=0x200156bc).
+        // The FP variants (ED/E9) select the same bank as their FType=1
+        // twins; F1/E1 always unstack from MSP (handler mode runs on MSP).
         let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
-        let mut sp = if to_psp { self.regs.psp } else { self.regs.msp };
+        let mut sp = if to_psp { self.regs.psp } else { self.regs.r[13] };
+        // The returning frame's lazy-stacking state must be sampled
+        // BEFORE the fp_stack pop below restores the outer frame's
+        // FPCCR — the restore-shape decision at the unstack (lazy:
+        // FPSCR only vs eager: full S file) belongs to the RETURNING
+        // frame. Reading FPCCR after the pop decides with the outer
+        // frame's LSPACT: when the outer frame was already stacked
+        // (LSPACT=0) but the returning nested handler never touched
+        // the FPU (its frame S slots are stale stack), the return
+        // eagerly restores S0-S15 from stale slots, clobbering the
+        // outer handler's live FP regs (measured: speaker synth pull
+        // S15 phase index replaced by a stale return address when
+        // IRQ43 returned into IRQ33's handler).
+        let returning_lspact = extended && (sys.p.read(sys, 0xE000EF34, 4) & 1 != 0);
         // Pop the returning entry's saved state first (its IT/FP context is
         // done; the outer frame owns the model FP state again). The FP pop
         // is unconditional: every take pushes exactly one save, so every
@@ -685,8 +707,7 @@ impl Cpu {
             // already advanced past the integer 8 words). Lazy-never-
             // stacked (LSPACT set): FPSCR only; else the full S file.
             // Either way the frame is 104 bytes total.
-            let fpccr = sys.p.read(sys, 0xE000EF34, 4);
-            if fpccr & 1 != 0 {
+            if returning_lspact {
                 self.regs.fpscr = mem.read32(sp.wrapping_add(64));
             } else {
                 for i in 0..16 {
@@ -859,9 +880,31 @@ impl Cpu {
             fpcar: sys.p.read(sys, 0xE000EF38, 4),
         });
         self.exc_stack.push(ExcEntry { irq, to_psp, fp_ext });
-        // The chained handler needs no FP reserve of its own here: the
-        // reused frame already spans it (sizes matched), and a lazy reserve
-        // just reuses FPCAR (the first-FPU-use hook stacks into the frame).
+        // FP reserve for the chained handler in the REUSED frame (r13 is
+        // at the frame base after the returnee's pop-pc): mirror
+        // take_exception — lazy (FPSCR stacked, FPCAR=base+32, LSPACT=1)
+        // or eager (full S file stacked, LSPACT=0). Without this FPCAR
+        // still points at the OUTER frame restored by the fp_stack pop,
+        // so the chained handler's first-FPU-use hook stacks into the
+        // wrong frame and its return eagerly restores stale slots from
+        // the reused frame (measured: IRQ43 tail-chained over IRQ42
+        // inside the speaker IRQ33 handler, S15 phase index clobbered
+        // with a stale return address).
+        if fp_ext {
+            let frame_base = self.regs.r[13];
+            let fpccr = sys.p.read(sys, 0xE000EF34, 4);
+            if fpccr & (1 << 30) != 0 {
+                mem.write32(frame_base.wrapping_add(96), self.regs.fpscr);
+                sys.p.write(sys, 0xE000EF38, 4, frame_base.wrapping_add(32));
+                sys.p.write(sys, 0xE000EF34, 4, fpccr | 1);
+            } else {
+                for i in 0..16 {
+                    mem.write32(frame_base.wrapping_add(32 + 4 * i as u32), self.regs.s[i]);
+                }
+                mem.write32(frame_base.wrapping_add(96), self.regs.fpscr);
+                sys.p.write(sys, 0xE000EF34, 4, fpccr & !1);
+            }
+        }
         let vector = (16 + irq) as u32;
         // Outer handler still active (stack deeper than this entry) means
         // the eventual return goes back to handler mode via F1.
