@@ -977,6 +977,10 @@ impl Cpu {
 
     pub fn run(&mut self, sys: &WasmSystem, mem: &mut dyn Memory, budget: u32) -> u32 {
         let mut done = 0;
+        // Trace flag cannot change mid-call (set only via the driver export
+        // between steps; no reentrant JS from Rust exec paths): hoist the
+        // atomic load out of the per-instruction path.
+        let trace_on = TRACE_ON.load(Ordering::Relaxed);
         // Publish executed-instruction progress to the shared virtual clock
         // in small chunks, so model reads mid-step (polled timer counters,
         // watchdog edges) observe time advancing instead of a frozen count.
@@ -994,38 +998,46 @@ impl Cpu {
             // Deferred MPU data fault from the previous instruction (see
             // mem.rs): raise before fetching the next one. Takes precedence
             // over new interrupt delivery (the fault is older).
-            if let Some((addr, exec)) = crate::system::take_mpu_fault() {
-                self.raise_memmanage(sys, mem, addr, exec);
-                // raise_memmanage either takes an exception (continues
-                // below) or records a loud halt (breaks next check).
-                if self.fault.is_some() {
-                    break;
+            // Deferred-fault gate (one Relaxed load on the hot path; the
+            // three take_* RMWs run only while a fault is latched). Raise
+            // order mpu > align > bus preserved exactly: at most one raise
+            // per iteration, and ANY_FAULT clears only once all three
+            // takes come back empty.
+            if crate::system::any_fault() {
+                if let Some((addr, exec)) = crate::system::take_mpu_fault() {
+                    self.raise_memmanage(sys, mem, addr, exec);
+                    // raise_memmanage either takes an exception (continues
+                    // below) or records a loud halt (breaks next check).
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Same channel for CCR.UNALIGN_TRP: latch UNALIGNED and raise
-            // through the UsageFault/HardFault routing (UsageFaults carry
-            // no fault address register, so only presence matters).
-            if crate::system::take_align_fault().is_some() {
-                let cfsr = sys.p.read(sys, 0xE000ED28, 4);
-                sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
-                self.raise_sync(sys, mem, Self::usage_target(sys));
-                if self.fault.is_some() {
-                    break;
+                // Same channel for CCR.UNALIGN_TRP: latch UNALIGNED and raise
+                // through the UsageFault/HardFault routing (UsageFaults carry
+                // no fault address register, so only presence matters).
+                if crate::system::take_align_fault().is_some() {
+                    let cfsr = sys.p.read(sys, 0xE000ED28, 4);
+                    sys.p.write(sys, 0xE000ED28, 4, cfsr | (1 << 24));
+                    self.raise_sync(sys, mem, Self::usage_target(sys));
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Deferred wild access (data path, or a straddling/o2 fetch the
-            // pre-check below could not see): raise with the latched class.
-            if let Some((addr, exec)) = crate::system::take_bus_fault() {
-                self.raise_bus(sys, mem, addr, exec);
-                if self.fault.is_some() {
-                    break;
+                // Deferred wild access (data path, or a straddling/o2 fetch the
+                // pre-check below could not see): raise with the latched class.
+                if let Some((addr, exec)) = crate::system::take_bus_fault() {
+                    self.raise_bus(sys, mem, addr, exec);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                crate::system::clear_any_fault();
             }
             let pc = self.regs.r[15] & !1;
-            if TRACE_ON.load(Ordering::Relaxed) {
+            if trace_on {
                 let mut buf = TRACE_BUF.lock().unwrap();
                 buf.push(pc);
                 // Bound host memory: trace is opt-in debug, but an
@@ -1039,15 +1051,18 @@ impl Cpu {
             }
             // Precise bus fault on a wild fetch: raise before executing
             // anything (a deferred dummy-NOP would advance PC and let the
-            // re-fault clobber BFAR).
-            if !mem.is_mapped(pc) {
-                self.raise_bus(sys, mem, pc, true);
-                if self.fault.is_some() {
-                    break;
+            // re-fault clobber BFAR). fetch16_checked fuses the mapped
+            // pre-check with the fetch (one dispatch, identical semantics).
+            let op = match mem.fetch16_checked(pc) {
+                Some(op) => op,
+                None => {
+                    self.raise_bus(sys, mem, pc, true);
+                    if self.fault.is_some() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let op = mem.fetch16(pc);
+            };
             let l = thumb::len(op);
             // Precise instruction-fetch XN check (MPU-enabled only; state
             // is clean here so violations raise synchronously, unlike the

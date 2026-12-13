@@ -168,12 +168,23 @@ pub(crate) fn unalign_trp() -> bool { UNALIGN_TRP.load(Ordering::Relaxed) }
 // fetch (one-instruction imprecision, documented; flags exact).
 static ALIGN_FAULT_VALID: AtomicBool = AtomicBool::new(false);
 static ALIGN_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
+/// Hot-loop gate for the cpu run loop: one Relaxed load replaces three
+/// take_* atomic RMWs per instruction when no deferred fault is latched
+/// (the overwhelmingly common case). Set by every pend_*; cleared by the
+/// run loop only after all three takes come back empty, so a still-latched
+/// lower-priority fault keeps the gate open across iterations (exact
+/// mpu > align > bus raise order preserved).
+static ANY_FAULT: AtomicBool = AtomicBool::new(false);
+pub fn any_fault() -> bool { ANY_FAULT.load(Ordering::Relaxed) }
+pub fn clear_any_fault() { ANY_FAULT.store(false, Ordering::Relaxed); }
 pub fn pend_align_fault(addr: u32) {
     if ALIGN_FAULT_VALID.load(Ordering::Relaxed) {
+        ANY_FAULT.store(true, Ordering::Relaxed);
         return;
     }
     ALIGN_FAULT_ADDR.store(addr, Ordering::Relaxed);
     ALIGN_FAULT_VALID.store(true, Ordering::Release);
+    ANY_FAULT.store(true, Ordering::Relaxed);
 }
 pub fn take_align_fault() -> Option<u32> {
     if ALIGN_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -193,11 +204,13 @@ static BUS_FAULT_ADDR: AtomicU32 = AtomicU32::new(0);
 static BUS_FAULT_EXEC: AtomicBool = AtomicBool::new(false);
 pub fn pend_bus_fault(addr: u32, exec: bool) {
     if BUS_FAULT_VALID.load(Ordering::Relaxed) {
+        ANY_FAULT.store(true, Ordering::Relaxed);
         return;
     }
     BUS_FAULT_ADDR.store(addr, Ordering::Relaxed);
     BUS_FAULT_EXEC.store(exec, Ordering::Relaxed);
     BUS_FAULT_VALID.store(true, Ordering::Release);
+    ANY_FAULT.store(true, Ordering::Relaxed);
 }
 pub fn take_bus_fault() -> Option<(u32, bool)> {
     if BUS_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -218,11 +231,13 @@ pub fn pend_mpu_fault(addr: u32, exec: bool) {
     // per byte; the last byte must not overwrite the faulting address
     // (silicon reports the access; the PPB probe needs the base address).
     if MPU_FAULT_VALID.load(Ordering::Relaxed) {
+        ANY_FAULT.store(true, Ordering::Relaxed);
         return;
     }
     MPU_FAULT_ADDR.store(addr, Ordering::Relaxed);
     MPU_FAULT_EXEC.store(exec, Ordering::Relaxed);
     MPU_FAULT_VALID.store(true, Ordering::Release);
+    ANY_FAULT.store(true, Ordering::Relaxed);
 }
 pub fn take_mpu_fault() -> Option<(u32, bool)> {
     if MPU_FAULT_VALID.swap(false, Ordering::Acquire) {
@@ -506,6 +521,7 @@ pub fn reset_globals() {
     MPU_FAULT_VALID.store(false, Relaxed);
     ALIGN_FAULT_VALID.store(false, Relaxed);
     BUS_FAULT_VALID.store(false, Relaxed);
+    ANY_FAULT.store(false, Relaxed);
     UNALIGN_TRP.store(false, Relaxed);
     set_mpu_force_unpriv(false);
     CURRENT_PRIV.store(true, Relaxed);

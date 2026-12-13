@@ -16,6 +16,15 @@ pub trait Memory {
     /// precisely instead of executing a dummy NOP (which would advance PC
     /// and let the re-fault clobber BFAR).
     fn is_mapped(&self, addr: u32) -> bool;
+    /// Mapped-fetch fusion for the run loop's hot path: `Some(halfword)`
+    /// when the fetch address is mapped (identical value and side effects
+    /// to `fetch16`, including the straddle-region dummy-0 with its
+    /// already-pended deferred fault), `None` when unmapped (no fetch
+    /// side effects, exactly like the loop's old is_mapped pre-check).
+    /// Default keeps the two-call shape; FlatMemory overrides to one call.
+    fn fetch16_checked(&self, addr: u32) -> Option<u16> {
+        if self.is_mapped(addr) { Some(self.fetch16(addr)) } else { None }
+    }
     fn write8(&mut self, addr: u32, v: u8);
     fn write16(&mut self, addr: u32, v: u16);
     fn write32(&mut self, addr: u32, v: u32);
@@ -399,6 +408,21 @@ impl Memory for FlatMemory {
     }
     fn is_mapped(&self, addr: u32) -> bool {
         self.mapped(addr)
+    }
+    fn fetch16_checked(&self, addr: u32) -> Option<u16> {
+        if is_periph(addr) {
+            return Some(crate::sys().p.read(crate::sys(), addr, 2) as u16);
+        }
+        if !self.mapped(addr) {
+            return None;
+        }
+        // Straddle (second byte unmapped): dummy 0 like fetch16, with the
+        // deferred bus fault already pended by fetch_byte — the run loop
+        // executes the dummy and raises at the next iteration top.
+        match (self.fetch_byte(addr), self.fetch_byte(addr.wrapping_add(1))) {
+            (Some(lo), Some(hi)) => Some((lo as u16) | ((hi as u16) << 8)),
+            _ => Some(0),
+        }
     }
     fn read16(&self, addr: u32) -> u16 {
         if is_periph(addr) {
