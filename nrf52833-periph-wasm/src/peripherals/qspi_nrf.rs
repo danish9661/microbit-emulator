@@ -4,12 +4,17 @@ use std::sync::{Mutex, OnceLock};
 use std::collections::HashMap;
 
 /// QSPI @ 0x40029000 (IRQ 41, external flash). Absent from the nRF52833 SVD
-/// revision we ship, so offsets are from the Product Specification:
-/// TASKS_ACTIVATE 0x000, READSTART 0x004, WRITESTART 0x008, ERASESTART
-/// 0x00C, DEACTIVATE 0x010, EVENTS_READY 0x104, STATUS 0x400 (READY bit0),
-/// READ.SRC 0x514 / DST 0x518 / CNT 0x51C, WRITE.SRC 0x520 / DST 0x524 /
-/// CNT 0x528, ERASE.PTR 0x52C / ERASE.LEN 0x530 (0 = 4KB sector, 1 = 64KB
-/// block), ENABLE 0x500.
+/// revision we ship (nRF52833 has no QSPI peripheral; this models the
+/// nRF52840/5340 QSPI IP): TASKS_ACTIVATE 0x000, READSTART 0x004,
+/// WRITESTART 0x008, ERASESTART 0x00C, DEACTIVATE 0x010, EVENTS_READY
+/// 0x104, STATUS 0x400 (READY bit0), READ.SRC 0x514 / DST 0x518 /
+/// CNT 0x51C, WRITE.SRC 0x520 / DST 0x524 / CNT 0x528, ERASE.PTR 0x52C /
+/// ERASE.LEN 0x530 (0 = 4KB sector, 1 = 64KB block), ENABLE 0x500.
+/// CINSTRCONF/DAT use the PS offsets (0x634/0x638/0x63C) with the legacy
+/// engine offsets (0x560/0x564/0x568) aliased. CINSTRCONF layout per PS
+/// (nRF52840/5340): OPCODE bits[7:0], LENGTH bits[11:8] (total bytes
+/// incl. opcode: 1B=opcode only .. 9B=opcode+BYTE0..BYTE7), LIO2 bit12,
+/// LIO3 bit13, WIPWAIT bit14, WREN bit15, LFEN bit16, LFSTOP bit17.
 /// Data path is driver-owned (no RAM handle in the model): transfers stage
 /// take_*() and complete when the driver moves bytes. The registered flash
 /// image backs native tests (and documents the JS contract): complete_write
@@ -35,6 +40,10 @@ pub struct QspiNrf {
     cinstrdat0: u32,
     cinstrdat1: u32,
 }
+
+/// PS CINSTRCONF long-frame bits (nRF52840/5340 QSPI IP).
+const CINSTRCONF_LFEN: u32 = 1 << 16;
+const CINSTRCONF_LFSTOP: u32 = 1 << 17;
 
 impl Default for QspiNrf {
     fn default() -> Self {
@@ -64,8 +73,12 @@ impl QspiNrf {
     /// Unknown opcodes complete READY without side effects (guest
     /// polls READY with timeout; a hung peripheral is worse).
     fn exec_cinstr_short(&mut self, sys: &System) {
-        let opcode = ((self.cinstrconf >> 8) & 0xFF) as u8;
-        let length = (self.cinstrconf & 0xF) as usize; // total incl opcode (1..9)
+        // PS CINSTRCONF: OPCODE bits[7:0]; LENGTH bits[11:8] = total
+        // frame bytes incl. opcode (1..9), so data bytes = LENGTH-1
+        // (1B: opcode only; 2B: +BYTE0; 4B: +BYTE0..2; 9B: +BYTE0..7).
+        // nrfx: NRF_QSPI_CINSTR_LEN_4B (=4) for a 3-byte JEDEC read.
+        let opcode = (self.cinstrconf & 0xFF) as u8;
+        let length = ((self.cinstrconf >> 8) & 0xF) as usize;
         let dat0 = self.cinstrdat0;
         let dat1 = self.cinstrdat1;
         let tx: [u8; 8] = [
@@ -78,6 +91,8 @@ impl QspiNrf {
             img_guard = Some(m.lock().unwrap());
         }
         let mut img: Option<&mut Vec<u8>> = img_guard.as_deref_mut().and_then(|m| m.get_mut("QSPI"));
+        // Address bytes are wire-first in CINSTRDAT0 (BYTE0 = addr[23:16],
+        // then [15:8], [7:0]); matches nrfx cinstrdata_set byte order.
         let addr24 = |tx: &[u8; 8]| ((tx[0] as u32) << 16) | ((tx[1] as u32) << 8) | tx[2] as u32;
         match opcode {
             0x9F => { rx[0] = 0xEF; rx[1] = 0x40; rx[2] = 0x17; } // W25Q64JV JEDEC
@@ -90,7 +105,10 @@ impl QspiNrf {
             }
             0x02 => {
                 let a = addr24(&tx) as usize;
-                let n = length.saturating_sub(4).min(8);
+                // Data bytes follow the 3 address bytes in tx[3..8], so
+                // at most 5 (valid LENGTH<=9 already implies <=5); the
+                // clamp also keeps invalid LENGTH 10..15 in bounds.
+                let n = length.saturating_sub(4).min(5);
                 if let Some(im) = img.as_deref_mut() {
                     for i in 0..n {
                         if a + i < im.len() { im[a + i] &= tx[3 + i]; }
@@ -111,6 +129,7 @@ impl QspiNrf {
         }
         drop(img);
         drop(img_guard);
+        // Response occupies the first LENGTH-1 data bytes (BYTE0 first).
         let n = length.saturating_sub(1).min(8);
         let mut v0: u32 = 0;
         let mut v1: u32 = 0;
@@ -281,9 +300,9 @@ impl Peripheral for QspiNrf {
             0x52C => self.erase_ptr,
             0x530 => self.erase_len,
             0x504 => self.ifconfig0,
-            0x560 => self.cinstrconf,
-            0x564 => self.cinstrdat0,
-            0x568 => self.cinstrdat1,
+            0x634 | 0x560 => self.cinstrconf,
+            0x638 | 0x564 => self.cinstrdat0,
+            0x63C | 0x568 => self.cinstrdat1,
             0x578 => self.cinstrdatacnt,
             _ => 0,
         }
@@ -298,7 +317,7 @@ impl Peripheral for QspiNrf {
                 // length from CINSTRDATACNT, data via READ.DST EasyDMA —
                 // staged through the same take_read host pump.
                 self.ev_ready = false;
-                if self.cinstrconf & (1 << 25) != 0 {
+                if self.cinstrconf & CINSTRCONF_LFEN != 0 {
                     self.read_src = ((self.cinstrdat0 & 0xFF) << 16)
                         | (((self.cinstrdat0 >> 8) & 0xFF) << 8)
                         | ((self.cinstrdat0 >> 16) & 0xFF);
@@ -318,7 +337,7 @@ impl Peripheral for QspiNrf {
             }
             0x008 => {
                 self.ev_ready = false;
-                if self.cinstrconf & (1 << 25) != 0 {
+                if self.cinstrconf & CINSTRCONF_LFEN != 0 {
                     self.write_dst = ((self.cinstrdat0 & 0xFF) << 16)
                         | (((self.cinstrdat0 >> 8) & 0xFF) << 8)
                         | ((self.cinstrdat0 >> 16) & 0xFF);
@@ -359,16 +378,16 @@ impl Peripheral for QspiNrf {
             0x52C => self.erase_ptr = value,
             0x530 => self.erase_len = value & 1,
             0x504 => self.ifconfig0 = value,
-            0x564 => self.cinstrdat0 = value,
-            0x568 => self.cinstrdat1 = value,
+            0x638 | 0x564 => self.cinstrdat0 = value,
+            0x63C | 0x568 => self.cinstrdat1 = value,
             0x578 => self.cinstrdatacnt = value & 0x1FF,
-            0x560 => {
-                let was_long = self.cinstrconf & (1 << 25) != 0;
+            0x634 | 0x560 => {
+                let was_long = self.cinstrconf & CINSTRCONF_LFEN != 0;
                 self.cinstrconf = value;
                 // Long-transfer finalize (LFEN|LFSTOP): the EasyDMA leg
                 // already staged/completed via READSTART/WRITESTART;
                 // signal READY for the guest's continue() poll.
-                if was_long && value & (1 << 24) != 0 {
+                if was_long && value & CINSTRCONF_LFSTOP != 0 {
                     self.ev_ready = true;
                     self.fire(sys);
                     return;
@@ -376,13 +395,11 @@ impl Peripheral for QspiNrf {
                 // Short custom instruction (LFEN=0): executes on CINSTRCONF
                 // write (nrfx_qspi_cinstr_xfer: set DAT, clear READY, write
                 // CONF, poll READY). Data <=8 bytes via CINSTRDAT0/1.
-                // Field layout (nRF52833 PS): LENGTH bits[3:0] (total bytes
-                // incl. opcode, 1..9), OPCODE bits[15:8], LFEN bit[25?].
-                // LFEN is bit 25 in the PS layout used here via mask below;
-                // long-mode (LFEN) transfers go through EasyDMA paths and
+                // PS layout: OPCODE bits[7:0], LENGTH bits[11:8] (total
+                // incl. opcode, 1..9), LFEN bit16, LFSTOP bit17.
+                // Long-mode (LFEN) transfers go through EasyDMA paths and
                 // are not executed synchronously here.
-                const LFEN: u32 = 1 << 25;
-                if value & LFEN == 0 {
+                if value & CINSTRCONF_LFEN == 0 {
                     self.exec_cinstr_short(sys);
                 }
             }
@@ -397,7 +414,10 @@ mod tests {
     use crate::system::test_dummy_system;
     #[test]
     fn cinstr_short_jedec_and_status() {
-        // Short custom instruction executes on CINSTRCONF write:
+        // Short custom instruction executes on CINSTRCONF write (PS
+        // offsets 0x634/0x638). nrfx word: opcode<<0 | LENGTH<<8, where
+        // LENGTH is total frame bytes incl. opcode (PS 1B..9B), so a
+        // 3-byte JEDEC read programs LENGTH_4B (=4), RDSR LENGTH_2B (=2).
         // JEDEC ID (0x9F) returns W25Q64 id in CINSTRDAT0 + READY;
         // RDSR (0x05) returns 0x00. (CircuitPython spi_flash init path.)
         let _g = crate::system::lock_boot();
@@ -405,16 +425,102 @@ mod tests {
         qspi_clear();
         qspi_register_flash("QSPI", &[0xFF; 64]);
         let mut q = QspiNrf::default();
-        let conf = |opcode: u32, length: u32| (opcode << 8) | length;
-        q.write(&sys, 0x560, conf(0x9F, 4)); // JEDEC: opcode+3 data bytes
-        assert_eq!(q.read(&sys, 0x564) & 0xFF, 0xEF, "JEDEC manufacturer");
-        assert_eq!((q.read(&sys, 0x564) >> 8) & 0xFF, 0x40, "JEDEC mem type");
-        assert_eq!((q.read(&sys, 0x564) >> 16) & 0xFF, 0x17, "JEDEC capacity (64Mbit)");
+        let conf = |opcode: u32, length: u32| opcode | (length << 8);
+        q.write(&sys, 0x634, conf(0x9F, 4)); // JEDEC: opcode+3 data bytes
+        assert_eq!(q.read(&sys, 0x638) & 0xFF, 0xEF, "JEDEC manufacturer");
+        assert_eq!((q.read(&sys, 0x638) >> 8) & 0xFF, 0x40, "JEDEC mem type");
+        assert_eq!((q.read(&sys, 0x638) >> 16) & 0xFF, 0x17, "JEDEC capacity (64Mbit)");
         assert_eq!(q.read(&sys, 0x104), 1, "READY after short instr");
+        // LENGTH=3 yields only 2 data bytes (total incl. opcode): the
+        // Lane-C raw-3 probe was under-programmed, not an engine bug.
         q.write(&sys, 0x104, 0);
-        q.write(&sys, 0x560, conf(0x05, 2)); // RDSR
-        assert_eq!(q.read(&sys, 0x564) & 0xFF, 0x00, "status not busy");
+        q.write(&sys, 0x634, conf(0x9F, 3));
+        assert_eq!(q.read(&sys, 0x638) & 0xFF, 0xEF, "JEDEC[0] at LENGTH_3B");
+        assert_eq!((q.read(&sys, 0x638) >> 16) & 0xFF, 0x00, "no 3rd byte at LENGTH_3B");
+        // Legacy engine offsets alias the PS CINSTRCONF/DAT0 block.
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x560, conf(0x9F, 4));
+        assert_eq!(q.read(&sys, 0x564) & 0xFFFFFF, 0x1740EF, "JEDEC via legacy offset");
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x634, conf(0x05, 2)); // RDSR: opcode+1 data byte
+        assert_eq!(q.read(&sys, 0x638) & 0xFF, 0x00, "status not busy");
         assert_eq!(q.read(&sys, 0x104), 1, "READY after RDSR");
+        qspi_clear();
+    }
+    #[test]
+    fn cinstr_short_read_pp_roundtrip() {
+        // READ (0x03): address wire-first in CINSTRDAT0 BYTE0..2
+        // (MSB first), response at BYTE0. LENGTH=7 (opcode+3 addr+3 data).
+        // PP (0x02): data follows the address at BYTE3.., LENGTH=6 for
+        // addr+2 data; AND semantics. Invalid LENGTH=15 clamps to the
+        // 5 data bytes present in DAT0/DAT1 (no out-of-bounds panic).
+        let _g = crate::system::lock_boot();
+        let sys = test_dummy_system();
+        qspi_clear();
+        let mut img = vec![0xFFu8; 256];
+        img[0x10..0x14].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        qspi_register_flash("QSPI", &img);
+        let mut q = QspiNrf::default();
+        let conf = |opcode: u32, length: u32| opcode | (length << 8);
+        // READ @0x10, 3 bytes.
+        q.write(&sys, 0x638, 0x0010_0000); // BYTE2=0x10 (addr[7:0])
+        q.write(&sys, 0x63C, 0);
+        q.write(&sys, 0x634, conf(0x03, 7));
+        assert_eq!(q.read(&sys, 0x638) & 0xFF, 0x11, "READ byte0");
+        assert_eq!((q.read(&sys, 0x638) >> 8) & 0xFF, 0x22, "READ byte1");
+        assert_eq!((q.read(&sys, 0x638) >> 16) & 0xFF, 0x33, "READ byte2");
+        assert_eq!(q.read(&sys, 0x104), 1, "READY after READ");
+        // PP @0x20 <- [0x0F, 0xF0] (BYTE3=first data byte, DAT1.BYTE0 next).
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x638, 0x0F20_0000);
+        q.write(&sys, 0x63C, 0xF0);
+        q.write(&sys, 0x634, conf(0x02, 6));
+        assert_eq!(backend_read(0x20, 2), vec![0x0F, 0xF0], "PP programmed");
+        // PP again with AND-clearing bytes, then READ back.
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x638, 0xFF20_0000);
+        q.write(&sys, 0x63C, 0x00);
+        q.write(&sys, 0x634, conf(0x02, 6));
+        assert_eq!(backend_read(0x20, 2), vec![0x0F, 0x00], "PP AND semantics");
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x638, 0x0020_0000);
+        q.write(&sys, 0x634, conf(0x03, 6)); // opcode+3 addr+2 data
+        assert_eq!(q.read(&sys, 0x638) & 0xFF, 0x0F, "READ-back byte0");
+        assert_eq!((q.read(&sys, 0x638) >> 8) & 0xFF, 0x00, "READ-back byte1");
+        // Invalid LENGTH=15 PP: clamp to 5 data bytes, never panic.
+        q.write(&sys, 0x104, 0);
+        q.write(&sys, 0x638, 0x0130_0000);
+        q.write(&sys, 0x63C, 0x0504_0302);
+        q.write(&sys, 0x634, conf(0x02, 15));
+        assert_eq!(backend_read(0x30, 5), vec![0x01, 0x02, 0x03, 0x04, 0x05], "PP LENGTH 15 clamped");
+        qspi_clear();
+    }
+    #[test]
+    fn cinstr_lfen_bit16_stages_read() {
+        // LFEN is PS bit16 (LFSTOP bit17): a CINSTRCONF write with LFEN
+        // must not execute a short instruction; READSTART then stages
+        // the LFEN long-mode leg (addr from CINSTRDAT0, len from the
+        // engine CINSTRDATACNT staging register), and LFEN|LFSTOP
+        // finalizes with READY.
+        let _g = crate::system::lock_boot();
+        let sys = test_dummy_system();
+        qspi_clear();
+        qspi_register_flash("QSPI", &vec![0xFF; 65536]);
+        let w = |off: u32, v: u32| sys.p.write(&sys, 0x4002_9000 + off, 4, v);
+        let r = |off: u32| sys.p.read(&sys, 0x4002_9000 + off, 4);
+        w(0x500, 1); // ENABLE
+        w(0x518, 0x2000_1000); // READ.DST (engine indirect map)
+        w(0x578, 4); // CINSTRDATACNT staging len (engine LFEN staging)
+        w(0x638, 0x0000_1000); // DAT0 BYTE1=0x10 -> read_src 0x1000
+        w(0x634, 0x03 | (1 << 8) | (1 << 16)); // opcode, LENGTH_1B, LFEN
+        assert_eq!(r(0x104), 0, "LFEN write does not exec short");
+        w(0x004, 1); // READSTART stages the long leg
+        assert_eq!(take_read(&sys), Some((0x1000, 0x2000_1000, 4)), "LFEN read staged");
+        assert_eq!(r(0x104), 0, "no READY before finalize");
+        complete_read(&sys);
+        w(0x104, 0); // driver consumed the leg; finalize re-raises READY
+        w(0x634, (1 << 16) | (1 << 17)); // LFEN|LFSTOP finalize
+        assert_eq!(r(0x104), 1, "READY after LFSTOP");
         qspi_clear();
     }
     #[test]
