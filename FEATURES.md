@@ -5,7 +5,7 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 ## Support matrix
 
 <!-- chip-matrix:begin -->
-✅ works &nbsp;·&nbsp; ⏳ on the chip, not emulated yet &nbsp;·&nbsp; — not on this chip
+✅ works &nbsp;·&nbsp; ❌ not emulated &nbsp;·&nbsp; N/A not on this chip
 
 | | micro:bit V2 (nRF52833) |
 |---|:---:|
@@ -13,14 +13,14 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | **Board hardware** | |
 | 5×5 LED matrix | ✅ |
 | Buttons A/B | ✅ |
-| Touch logo | ✅ pin level (capacitive sensing ⏳) |
-| Accelerometer (LSM303AGR) | ✅ values, tilt, freefall, shake |
-| Gyroscope | — (no gyro fitted) |
+| Touch logo | ✅ pin level · ❌ capacitive sensing |
+| Accelerometer (LSM303AGR) | ✅ values, tilt, freefall, shake · ❌ FIFO overrun semantics |
+| Gyroscope | N/A (no gyro fitted) |
 | Compass (LSM303AGR mag) | ✅ data path + `heading()` calibration (dwell-drive audit cell) |
 | Temperature (die) | ✅ |
-| Light sensor (matrix pins) | ⏳ API returns, accuracy unproven |
+| Light sensor (matrix pins) | ❌ API returns 0 — discharge-timing stimulus not modelled |
 | Speaker / music tones | ✅ tones + `wait=True` completion (HAPPY x3) |
-| Microphone (PDM) | ✅ |
+| Microphone (PDM) | ✅ · ❌ SPL calibration (level reads guest-side 0, see Microphone section) |
 | Edge connector GPIO | ✅ |
 | ADC (SAADC) | ✅ incl. channel switching |
 | PWM | ✅ duty/frequency readback |
@@ -28,16 +28,17 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | SPI | ✅ |
 | UART (console) | ✅ |
 | **Wireless** | |
-| Radio (802.15.4-class, bare-metal) | ✅ TX/RX loopback |
+| Radio (802.15.4-class, bare-metal) | ✅ TX/RX loopback · ❌ two-board cells (frontend Phase 2) |
 | Bluetooth LE (S132 SVC face) | ✅ GAP/GATT, pairing, virtual air + Bumble bridge |
-| NFC | ✅ pin-route model |
+| NFC | ✅ NFCT tag model (see NFC section) |
 | **Clocks and power** | |
 | RTC / TIMER / SysTick / DWT timing | ✅ pace-gated (see below) |
 | Sleep / WFI + fast-forward | ✅ |
 | Watchdog | ✅ |
 | USB device | ✅ model (CP on V2 uses KL27 for USB; nRF USBD not enabled by CP firmware) |
+| USB host mode | N/A (USBD is device-only) |
 | KL27 interface MCU | ✅ host protocol model (UIPM/FLASH; see KL27 section) |
-| QSPI flash (64 Mbit) | ✅ indirect DMA + custom instructions · ⏳ XIP window |
+| QSPI flash (64 Mbit) | ✅ indirect DMA + custom instructions · ❌ XIP window |
 | I2S audio | ✅ DMA RX/TX (proof-tested) |
 
 <!-- chip-matrix:end -->
