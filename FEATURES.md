@@ -106,7 +106,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 ## Microphone (V2)
 
 - PDM microphone via the PDM peripheral EASYDMA pump (`pdm_take_sample`/`pdm_complete_sample`); host supplies samples (bench: 440 Hz sine + noise when RUN_MIC P0.20 powered, silence otherwise).
-- `microphone.sound_level()` returns 0 with silence fill (audit cell). Stimulus path: host fills PDM buffers; level accuracy vs SPL is uncalibrated. ⏳ SPL accuracy.
+- `microphone.sound_level()` returns 0 under all stimuli (audit cell + sweep 2026-12-13: PDM sine at amplitudes 0/1000/4000/12000/30000 via the host pump — still 0). Measured root cause is guest-side: the MP v1.18 image contains **zero references to the PDM base `0x4001D000`** and the guest never enables/stages PDM in this boot (ENABLE/PSEL/PTR/MAXCNT all reset, zero `pdm_take_sample` stagings) — `sound_level()` returns a firmware-side 0 without reaching the peripheral. The engine PDM model itself is implemented and cargo-proven (`pdm_nrf` tests + `pdm_nrf` blinky proof); SPL accuracy is therefore blocked on the guest mic-service path, not the engine PDM. ⏳ guest mic-service trace.
 
 ## I2S
 
