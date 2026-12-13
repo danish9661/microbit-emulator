@@ -1517,7 +1517,20 @@ pub fn exec16(cpu: &mut Cpu, sys: &WasmSystem, mem: &mut dyn Memory, op: u16, pc
             return fault(cpu, pc, op, 0, 2);
         }
         let svc = (o & 0xFF) as u8;
-        if (0x60..=0xBF).contains(&svc) || (0xC0..=0xC3).contains(&svc) {
+        // Full-chain boot (MBR -> SD -> app / DFU bootloader): when VTOR
+        // points at the REAL SVC handler in the shipped DFU image (MBR
+        // forwarder @0xAA4, S132 @0x1AEAC, bootloader dispatcher @0x7B51C),
+        // the matched SoftDevice binary must answer — the bootloader was
+        // built against a different S132 SVC numbering than the apps
+        // (its svc 168/98 are GATTS calls that are RW_AUTHORIZE_REPLY /
+        // GATTC_WRITE in the model's map), so model interception answered
+        // garbage (INVALID_STATE) and DFU init aborted into a reset loop.
+        // Direct-app boots keep VTOR on the app stub (or garbage vectors
+        // in unit-test images) and still hit the model below.
+        let vtor = sys.p.read(sys, 0xE000_ED08, 4);
+        let svc_handler = mem.read32(vtor.wrapping_add(44)) & !1;
+        let real_sd_handler = matches!(svc_handler, 0x0000_0AA4 | 0x0001_AEAC | 0x0007_B51C);
+        if !real_sd_handler && ((0x60..=0xBF).contains(&svc) || (0xC0..=0xC3).contains(&svc)) {
             let mut r = [0u32; 13];
             r.copy_from_slice(&cpu.regs.r[0..13]);
             if let Some(r0) = crate::sd_ble::handle_svc(sys, mem, svc, &r) {
@@ -2382,7 +2395,9 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    // sub = 10:rot (GAS-verified: sxth.w ror #24 = fa0f f5b3);
+                    // matching only sub==8 faulted every rotate != 0.
+                    8..=11 => {
                         if o2 & 0xC0 != 0x80 {
                             return fault(cpu, pc, op1, op2, 4);
                         }
@@ -2416,8 +2431,9 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
-                        // UXT AH / UXTH (op2 = F:Rd:10:rot:Rm)
+                    8..=11 => {
+                        // UXT AH / UXTH (op2 = F:Rd:10:rot:Rm; GAS/clang:
+                        // uxth.w ror #16 = fa1f f5a3, sub=10)
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, pc, op1, op2, 4);
                         }
@@ -2442,7 +2458,7 @@ pub fn exec32(
                     return fault(cpu, pc, op1, op2, 4);
                 }
                 let sub = (o2 >> 4) & 0xF;
-                if op == 2 && (sub == 8 || sub == 9) {
+                if op == 2 && (8..=11).contains(&sub) {
                     if o2 & 0xF0C0 != 0xF080 {
                         return fault(cpu, pc, op1, op2, 4);
                     }
@@ -2486,7 +2502,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 | 9 => {
+                    8..=11 => {
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, pc, op1, op2, 4);
                         }
@@ -2530,7 +2546,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    8..=11 => {
                         if o2 & 0xC0 != 0x80 {
                             return fault(cpu, pc, op1, op2, 4);
                         }
@@ -2564,7 +2580,7 @@ pub fn exec32(
                         adv(cpu, pc, 4);
                         return true;
                     }
-                    8 => {
+                    8..=11 => {
                         // UXTAB / UXTB (op2 = F:Rd:10:rot:Rm)
                         if o2 & 0xF0C0 != 0xF080 {
                             return fault(cpu, pc, op1, op2, 4);

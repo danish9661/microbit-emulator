@@ -1037,21 +1037,22 @@ emu.init();</textarea>
   // `makecode` hex parks in scheduler idle (user program never runs —
   // CODAL init tail post1 never returns; see STATUS §5), but the
   // arrow/blink/scroll/rotation preset programs DO run (proven lit in
-  // P158/P159; arrows + scroll + rotation take post-render firmware
-  // unwind faults, matrix keeps the last frame). Same path the native
-  // probes use.
+  // P158/P159; the old post-render "unwind faults" were an emulator
+  // stale-MSP-bank bug, FIXED P165 — rotation/scroll now sequence and
+  // loop fault-free, asserted by run_mc_matrix.mjs). Same path the
+  // native probes use.
   const MC_BLURB = {
     makecode: 'scheduler-idle, no UART output by design — dark matrix expected (see Docs)',
-    mc_arrow: 'arrow North renders 9 LEDs (post-render firmware fault parks; see Docs)',
+    mc_arrow: 'arrow North renders 9 LEDs (see Docs)',
     mc_smiley: 'smiley renders 9 LEDs via showLeds (see Docs)',
     mc_heart: 'heart icon renders 16 LEDs (see Docs)',
     mc_plot: 'corner plot renders 5 LEDs (see Docs)',
-    mc_east: 'arrow East renders 9 LEDs (post-render firmware fault parks; see Docs)',
-    mc_south: 'arrow South renders 9 LEDs (post-render firmware fault parks; see Docs)',
-    mc_west: 'arrow West renders 9 LEDs (post-render firmware fault parks; see Docs)',
+    mc_east: 'arrow East renders 9 LEDs (see Docs)',
+    mc_south: 'arrow South renders 9 LEDs (see Docs)',
+    mc_west: 'arrow West renders 9 LEDs (see Docs)',
     mc_blink: 'blink runs: forever+pause toggles P0.02 (scheduler healthy)',
-    mc_scroll: 'scroll renders H column, faults ~28M in (firmware queue fault; see Docs)',
-    mc_rotation: 'rotation shows North→East, faults ~72M (firmware unwind; see Docs)',
+    mc_scroll: 'scroll loops H-i-! glyphs fault-free (see Docs)',
+    mc_rotation: 'rotation sequences North→East→South→West, looping (see Docs)',
   };
   function bootMakeCodeApp() {
     bootDirectApp('MakeCode', MC_BLURB[stagedKind] || MC_BLURB.makecode);

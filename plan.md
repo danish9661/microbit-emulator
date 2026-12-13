@@ -3996,3 +3996,52 @@ wasm-bindgen "=0.2.126" so the drift can't recur; canonical bytes =
 committed demo/pkg at the tag. Duty also verified end-to-end through the
 shipped bundle (observe 250->2500bp, polarity, clamp all hold via JS).
 
+## 129. P165 rotation/scroll sequencing + full bootloader chain (2026-12-11)
+
+User asked to do the two parked items: MakeCode rotation/scroll
+"firmware unwind faults" and the full MBR->BL->SD->app chain. Both
+closed; every blocker was an emulator bug (none required silicon
+state invention — the P107 park rationale is withdrawn).
+
+Rotation/scroll (was P156-P159 "firmware unwind fragility"):
+step(1) replay at batch 2000 reproduced the S->W HardFault exactly.
+CODAL's TIMER1 dispatcher (0x302d8) returns via pop{pc}=EXC_RETURN
+(0xFFFFFFE9); the stacked frame was CORRECT (PC=0x37ae2) but
+`exception_return` unstacked from the banked MSP, which a nested
+TIMER3 return had left at the inner frame top (run-loop bank sync
+only runs in thread mode; silicon MSP IS r13 in handler mode).
+Fix: unstack MSP returns from `read_msp()` (cpu_bug #5; regression
+`nested_return_then_pop_pc_unstacks_current_sp`, fails pre-fix).
+Rotation now sequences N->E->S->W->N... and scroll loops its glyphs
+at batch 200/2000/20000 over 400M virtual instructions, zero
+faults; `run_mc_matrix.mjs` asserts in-order NESW + scroll loop +
+no entered HardFault (IPSR=3) on every preset.
+
+Full chain (was LEFT-3 PARKED): boot at image vector 0x0, no
+seeding. Four blockers in order found: (1) subword peripheral
+writes zeroed upper lanes (merge kept only lower lanes), so SD's
+per-byte SetPriority erased IPR22 and BL's validator reset-looped
+every pass (cpu_bug #6 + regression). (2) Thumb-2 extend-with-rotate
+encodings (sub 8..11) faulted in BL ring-buffer code (cpu_bug #7 +
+regression, GAS/clang-verified bytes). (3) `reset_cpu` kept
+pre-reset NVIC/MWU state: BL-pass MWU pending fired in MBR pass 2;
+reset_cpu now applies silicon system-reset core state (NVIC
+default, VTOR=0, MWU cleared+disarmed; RAM/flash survive).
+(4) GPREGRET/2 POR value modelled 0xFF: BL's cold-boot gate
+(GPREGRET & 0xB1) always read DFU-requested and parked in DFU
+advertising; PS reset value is 0x00 (now modelled + asserted).
+Plus: SVCs whose VTOR points at the real MBR/SD/BL handler
+(0xAA4/0x1AEAC/0x7B51C) now fall through to the matched SD binary —
+BL was built against a different S132 SVC numbering than the apps
+(its svc168/98 are GATTS calls that map to RW_AUTHORIZE_REPLY/
+GATTC_WRITE in the model's numbering); direct-app boots (app-stub
+or garbage vectors) keep model interception, so all sd_ble proofs
+stay green. Chain proof: `demo/parts/ble_lang/run_chain_boot.mjs`
+(MPY banner+REPL `print(1+2)->3`, MC arrow North, zero faults from
+vector 0), wired as `test:chain` in `test:wasm`.
+
+Gates: cargo 289/289 single-threaded; test:wasm exit 0 (incl.
+strengthened mc-matrix + chain); browser_verify_16 16/16 zero page
+errors; demo/pkg rebuilt. STATUS P159/P156 verdicts and LEFT-3
+corrected in place (additive CORRECTION notes).
+

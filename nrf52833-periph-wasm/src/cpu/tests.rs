@@ -1760,6 +1760,37 @@ fn it_pred_shift_preserves() {
 }
 
 #[test]
+fn extend_w_rotate_encodings() {
+    // Thumb-2 extend-with-rotate (FA class, sub = 10:rot in o2[7:4]):
+    // the decoder matched only sub==8 (rotate 0), so every ror #8/#16/#24
+    // form faulted — first hit in the bootloader's ring-buffer code
+    // (uxth.w r5,r3,ror #16 = fa1f f5a3) on the full-chain boot path.
+    // Encodings GAS/clang-verified (xpack 14.2.1 / clang armv7em).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../blinky/blinky_nrf.bin"));
+    let sys = crate::sys();
+    let prog: [(u16, u16, u32, u32); 5] = [
+        (0xFA1F, 0xF5A3, 0x1234_5678, 0x0000_1234), // uxth.w r5,r3,ror #16
+        (0xFA0F, 0xF5B3, 0xAB00_0080, 0xFFFF_80AB), // sxth.w r5,r3,ror #24
+        (0xFA5F, 0xF5A3, 0x1234_5678, 0x0000_0034), // uxtb.w r5,r3,ror #16
+        (0xFA4F, 0xF593, 0x0000_FF80, 0xFFFF_FFFF), // sxtb.w r5,r3,ror #8
+        (0xFA33, 0xF5B3, 0x0001_0002, 0x0101_0202), // uxtab16.w r5,r3,r3,ror #24
+    ];
+    for (i, (o1, o2, _, _)) in prog.iter().enumerate() {
+        mem.write16(0x20002000 + i as u32 * 4, *o1);
+        mem.write16(0x20002002 + i as u32 * 4, *o2);
+    }
+    cpu.regs.r[3] = 0;
+    cpu.regs.r[15] = 0x20002001;
+    for (i, (_, _, input, want)) in prog.iter().enumerate() {
+        cpu.regs.r[3] = *input;
+        cpu.run(sys, &mut mem, 1);
+        no_fault(&cpu, &mem);
+        assert_eq!(cpu.regs.r[5], *want, "extend form {i}");
+    }
+}
+
+#[test]
 fn bare_subreg_sets_flags() {
     // subs r3,r3,r0 (1A1B) unpredicated with equal inputs -> Z=1.
     // Run EXACTLY 1 step: run_snippet's trailing NOPs (movs r0,r0) would
@@ -2870,6 +2901,50 @@ fn tail_chain_reuses_frame() {
     assert!(cpu.exception_return(sys, &mut mem, lr_b, cpu.regs.r[15] & !1));
     no_fault(&cpu, &mem);
     assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert!(cpu.exc_stack.is_empty(), "stack drained");
+}
+
+#[test]
+fn nested_return_then_pop_pc_unstacks_current_sp() {
+    // Regression (docs/cpu_bug.md #5): exception_return unstacked from the
+    // banked MSP, which is stale in handler mode — push/pop move r13, the
+    // bank only syncs at entry/return. CODAL's scheduler returns from its
+    // TIMER handler via ldmia{pc}=EXC_RETURN after a nested TIMER preempted
+    // and returned (leaving the bank at the inner frame's top); unstacking
+    // from the bank resumed into stack garbage (MakeCode rotation/scroll
+    // HardFault at the S->W transition). Direct-drive the same shape:
+    // A entered, stack frame pushed (r13 moves, bank stays), B preempts
+    // and returns (bank = A working SP), A epilogue pops r13 back to its
+    // frame base, then returns via EXC_RETURN_MSP.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(true));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x3); // ISER0: IRQ0+IRQ1
+    mem.write32(0xE000E400, 0x000040C0); // IPR0: A=0xC0, B=0x40 (B preempts A)
+    cpu.take_exception(sys, &mut mem, 0);
+    assert_eq!(cpu.ipsr, 16, "in A handler");
+    let a_lr = cpu.regs.r[14];
+    assert_eq!(a_lr, super::EXC_RETURN_MSP);
+    let a_frame = cpu.regs.r[13]; // A frame base (bank == r13 here)
+    cpu.regs.r[13] -= 80; // A handler stack usage (pushes + locals)
+    sys.p.nvic.borrow_mut().set_intr_pending(1);
+    cpu.run(sys, &mut mem, 4); // B preempts A, spinning handler
+    assert_eq!(cpu.ipsr, 17, "B preempted A");
+    let b_lr = cpu.regs.r[14];
+    assert_eq!(b_lr, super::EXC_RETURN_HANDLER);
+    assert!(cpu.exception_return(sys, &mut mem, b_lr, cpu.regs.r[15] & !1));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 16, "B returned into A");
+    assert_eq!(cpu.regs.msp, a_frame - 80, "bank left at A working SP (stale for MSP)");
+    // A epilogue: ldmia sp! pops back to the frame base, LR = EXC_RETURN.
+    cpu.regs.r[13] = a_frame;
+    cpu.regs.r[14] = a_lr;
+    assert!(cpu.exception_return(sys, &mut mem, a_lr, cpu.regs.r[15] & !1));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+    assert_eq!(cpu.regs.r[15] & !1, 0x100, "thread PC unstacked from A's frame, not the stale bank");
+    assert_eq!(cpu.regs.r[13], 0x20002000, "thread SP restored past A's frame");
     assert!(cpu.exc_stack.is_empty(), "stack drained");
 }
 

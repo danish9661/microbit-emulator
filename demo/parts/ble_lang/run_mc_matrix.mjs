@@ -35,8 +35,15 @@ function parseHexFile(fn) {
 }
 
 // Expected persistence-OR lit sets, recorded from live runs (P158/P159).
-// Arrow singles may take a post-render fault (documented unwind class);
-// the assertion only needs the lit set + at least one lit window.
+// Post-render HardFaults on the singles were an emulator CPU bug
+// (stale MSP bank on exception return, docs/cpu_bug.md #5) — fixed; every
+// preset must now also finish with ipsr != 3 (no entered HardFault).
+// Rotation must SEQUENCE N->E->S->W in order and scroll must loop its
+// glyphs (distinct lit sets over time), both under the batch-2000 pump.
+const GLYPH = {
+  N: "2,6,7,8,10,12,14,17,22", E: "2,8,10,11,12,13,14,18,22",
+  S: "2,7,10,12,14,16,17,18,22", W: "2,6,10,11,12,13,14,16,22",
+};
 const CASES = [
   { hex: "mbcodal-arrow.hex", want: "2,6,7,8,10,12,14,17,22" },
   { hex: "mbcodal-east.hex", want: "2,8,10,11,12,13,14,18,22" },
@@ -45,12 +52,12 @@ const CASES = [
   { hex: "mbcodal-smiley.hex", want: "1,3,6,8,15,19,21,22,23" },
   { hex: "mbcodal-heart.hex", want: "1,3,5,6,7,8,9,10,11,12,13,14,16,17,18,22" },
   { hex: "mbcodal-plot.hex", want: "0,4,12,20,24" },
-  { hex: "mbcodal-scroll.hex", want: null }, // evolving; assert non-dark below
-  { hex: "mbcodal-rotation.hex", want: "2,6,7,8,10,12,14,17,22" }, // North frame
+  { hex: "mbcodal-scroll.hex", want: null, scroll: true }, // evolving; loops glyphs
+  { hex: "mbcodal-rotation.hex", want: "2,6,7,8,10,12,14,17,22", seq: "NESW" },
 ];
 
 let fails = 0;
-for (const { hex, want } of CASES) {
+for (const { hex, want, seq, scroll } of CASES) {
   const { img, uicr } = parseHexFile(path.join(here, "..", "..", "firmware", hex));
   const appSp = img[0x1c000] | (img[0x1c001] << 8) | (img[0x1c002] << 16) | (img[0x1c003] << 24);
   const appPc = img[0x1c004] | (img[0x1c005] << 8) | (img[0x1c006] << 16) | (img[0x1c007] << 24);
@@ -81,17 +88,50 @@ for (const { hex, want } of CASES) {
   };
   for (let w = 0; w < 130; w++) for (let i = 0; i < 150; i++) pump(2000);
   const sticky = new Array(25).fill(0);
+  let hardFault = false;
+  if (seq || scroll) {
+    // Sequencing phase: 1M-instruction persistence windows classified
+    // against the arrow glyphs. Rotation: N,E,S,W in order. Scroll:
+    // >=20 distinct lit sets (H,i,! and their transitions, looping).
+    const seen = new Set();
+    let got = "", win = new Array(25).fill(0), winT = t;
+    const tLimit = seq ? 280000000 : 320000000;
+    while (t < tLimit) {
+      pump(2000);
+      const m = Array.from(wasm.matrix_state());
+      for (let j = 0; j < 25; j++) win[j] |= m[j];
+      if (cpu.get_ipsr() === 3 || cpu.fault_pc() !== 0xffffffff) { hardFault = true; break; }
+      if (t - winT >= 1000000) {
+        const litW = win.map((v, j) => v !== 0 ? j : '').filter(x => x !== '').join(',');
+        if (litW) {
+          seen.add(litW);
+          for (const [g, set] of Object.entries(GLYPH)) {
+            if (litW === set && (got === "" || g !== got[got.length - 1])) got += g;
+          }
+        }
+        win = new Array(25).fill(0); winT = t;
+        if (seq && got.includes(seq)) break;
+        if (scroll && seen.size >= 20 && t > 160000000) break;
+      }
+    }
+    Date.now = rn;
+    const seqOk = seq ? got.includes(seq) : seen.size >= 20;
+    if (!seqOk || hardFault) { console.log(`FAIL: ${hex} seq=${got||'-'} distinct=${seen.size} hardFault=${hardFault} t=${t}`); fails++; }
+    else console.log(`ok: ${hex} seq=${seq ? got : '-'} distinct=${seen.size} t=${t}`);
+    continue;
+  }
   for (let k = 0; k < 25000; k++) {
     pump(400);
     const m = Array.from(wasm.matrix_state());
     for (let j = 0; j < 25; j++) sticky[j] |= m[j];
     if (cpu.fault_pc() !== 0xffffffff) break;
   }
+  if (cpu.get_ipsr() === 3) hardFault = true;
   Date.now = rn;
   const lit = sticky.map((v, j) => v !== 0 ? j : '').filter(x => x !== '').join(',');
   const n = sticky.filter(v => v !== 0).length;
-  const ok = want === null ? n >= 1 : lit === want;
-  if (!ok) { console.log(`FAIL: ${hex} lit=${lit||'dark'} want=${want||'non-dark'}`); fails++; }
+  const ok = !hardFault && (want === null ? n >= 1 : lit === want);
+  if (!ok) { console.log(`FAIL: ${hex} lit=${lit||'dark'} want=${want||'non-dark'} hardFault=${hardFault}`); fails++; }
   else console.log(`ok: ${hex} lit=${lit} n=${n}`);
 }
 if (fails) { console.log(`${fails} FAILURES`); process.exit(1); }

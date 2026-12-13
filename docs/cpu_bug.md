@@ -70,3 +70,61 @@ pc/opcode), fix in the core, add a native regression test.
 - Why old tests stayed green: no prior test put a flag-setting T1 inside
   an IT block ahead of a flag-sensitive later slot (the MOVS/ADD-reg
   guards covered only their own idioms).
+
+## 5. exception_return unstacked from the stale MSP bank (FIXED 2026-12-11)
+
+- Claim: `exception_return` computed the unstack base from the banked
+  `regs.msp`, which is only synced at exception entry/return. In handler
+  mode push/pop move `r13` freely (the run-loop bank sync runs only in
+  thread mode), so after a nested return the bank pointed at the inner
+  frame's top while the handler's own `ldmia sp!,{...,pc}` epilogue had
+  restored `r13` to *its* frame base. Silicon has no separate MSP bank
+  in handler mode: MSP **is** `r13`.
+- Repro (MakeCode rotation/scroll, batch-2000 pump): CODAL's TIMER1
+  handler tail-calls the event dispatcher (0x302d8), which returns via
+  `pop {pc}` = EXC_RETURN_MSP_FP (0xFFFFFFE9). Trace + step(1) replay:
+  nested TIMER3 (ipsr 42) preempted inside it and returned (bank left
+  at the inner frame top 0x2001fe80), outer epilogue popped SP back to
+  its frame base 0x2001ff50 (frame contents verified correct:
+  stacked PC=0x37ae2), then the return unstacked from the stale bank
+  and resumed at PC=0x200025d0 (fiber-stack data) -> precise BusFault
+  -> HardFault park 0x37f4e. Schedule-dependent (batch 20000 happened
+  to miss the window; batch 200 faulted in boot) — previously misfiled
+  as firmware unwind fragility (STATUS P156–P159, superseded).
+- Fix: `src/cpu/mod.rs` `exception_return` unstacks MSP-family returns
+  from `read_msp()` (current SP in handler mode), not the raw bank.
+  PSP returns keep the bank (not the active SP in handler mode; MSR PSP
+  updates the bank itself, so it stays authoritative).
+- Regression: `cpu::tests::nested_return_then_pop_pc_unstacks_current_sp`
+  (direct-drive nested shape; fails pre-fix with PC=0 vs thread 0x100).
+- Proof: rotation sequences N->E->S->W->N... and scroll loops at
+  batch 200/2000/20000 over 400M virtual instructions, zero faults;
+  `run_mc_matrix.mjs` now asserts in-order sequencing + no HardFault.
+
+## 6. Subword peripheral writes zeroed upper lanes (FIXED 2026-12-11)
+
+- Claim: `Peripherals::write` merged byte/halfword stores by preserving
+  only lanes *below* the written byte and dropped the rest of the old
+  word. Models that unpack a full word (NVIC IPR) therefore lost upper
+  lanes on every subword store: SD's per-byte `sd_nvic_SetPriority`
+  loop wrote IPR22=0xC0 then IPR21=0xC0, and the second store erased
+  IPR22 — the DFU bootloader's IPR22 validator then failed every pass
+  and the full boot chain reset-looped. (Write-side sibling of #3.)
+- Fix: `src/peripherals/mod.rs` byte-enable merge preserves every old
+  lane except the written one(s), for any subword write (offset 0
+  included); word writes keep the legacy path.
+- Regression: `peripherals::svd_tests::subword_writes_preserve_upper_lanes`.
+
+## 7. Thumb-2 extend-with-rotate faulted (FIXED 2026-12-11)
+
+- Claim: the FA-class extend arms (SXTH/UXTH/SXTB/UXTB + *AB16 forms)
+  matched only `sub == 8` (rotate 0). Valid encodings carry
+  `sub = 10:rot` (8..=11), so every `ror #8/#16/#24` form raised a
+  decoder fault — first hit at `uxth.w r5,r3,ror #16` (FA1F F5A3) in
+  the DFU bootloader's ring buffer on the full-chain boot path.
+- Ground truth: GAS/clang armv7e-m (`uxth.w r5,r3,ror #16` = fa1f f5a3,
+  `sxth.w ror #24` = fa0f f5b3, `uxtab16 ror #24` = fa33 f5b3, ...).
+- Fix: `src/cpu/thumb.rs` FA arms accept `8..=11` (rotate = (o2>>4)&3 *8
+  was already computed).
+- Regression: `cpu::tests::extend_w_rotate_encodings` (5 GAS-verified
+  encodings executed with distinct rotate/sign discriminators).

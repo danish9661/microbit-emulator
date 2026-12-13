@@ -4,9 +4,10 @@
 > todo states. Trust this over memory. Details in `STATUS.md` / `plan.md` /
 > `HANDOVER.md` (HANDOVER stale at 535cfcb/203 — this file supersedes for state).
 
-## 0. Snapshot (2026-10-07, P164 fully green: cargo 277 + test:wasm 143)
+## 0. Snapshot (2026-12-11, P165: rotation/scroll sequencing + FULL CHAIN boot closed; cargo 289 + test:wasm + chain green)
 
-- HEAD: `4f7cc5e` "RX leg complete: CRCSTATUS fix + loopback air emulation + proofs".
+- P165 (this turn): (1) MakeCode rotation/scroll NW faults were an emulator stale-MSP-bank bug in `exception_return` (cpu_bug #5) — now sequences N->E->S->W and loops fault-free at all pump batches; `run_mc_matrix.mjs` asserts sequencing + no HardFault. (2) Full MBR->BL->SD(binary)->app chain boots from vector 0 with NO seeding (MPY banner+REPL, MC arrow proven in `run_chain_boot.mjs` / `test:chain`): fixed subword-write lane merge (cpu_bug #6), Thumb-2 extend-rotate decode (cpu_bug #7), `reset_cpu` silicon reset core state (NVIC/VTOR/MWU), GPREGRET POR=0x00, and SVC fall-through to the real SD binary when VTOR points at MBR/SD/BL handlers. STATUS LEFT-3 + P159 verdicts corrected. Gates: cargo 289/289 `--test-threads=1`, `npm run test:wasm` exit 0, browser 16/16. demo/pkg rebuilt.
+- HEAD: `1ae38ff` (+6 BLE-air commits over origin) + P165 working tree (uncommitted when this banner was written).
 - Branch: `master`, in sync with `origin/master` (P162 packaging changes uncommitted; user chose "full but clean").
 - Suite: **274 single green** + test:wasm exit 0 (143 oks) on the final tree + `run_mpy_full.mjs` full-face green.
 - P162 (this turn): 1.0.1 shipped WITHOUT `pkg/` (dead tarball) — wasm-pack's `pkg/.gitignore` (`*`) is honored by npm's hierarchical ignore-walk despite `files[]`; fixed by deleting it + `rm -f` in both build scripts, 5/5 engine files pack. New `demo/emulator.js` entry (`main`+`exports`, ESM) proven by booting arrow North 9/9 through it. Pruned 14 dev-only paths from `files[]`; kept examples repointed at shipped `../../pkg` (caught a short repoint via chain red). Tarball: 48 files.

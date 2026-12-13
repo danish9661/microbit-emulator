@@ -516,9 +516,23 @@ impl Peripherals {
             return self.write(sys, addr, 1, v);
         }
         let (addr, byte_offset) = Self::align_addr_4(addr);
-        if byte_offset != 0 {
+        if byte_offset != 0 || _size == 1 || _size == 2 {
+            // Byte-enable merge: preserve every OLD lane except the written
+            // one(s). The previous merge (offset != 0 only, lanes below
+            // only) zeroed upper lanes in the word handed to models that
+            // unpack full words (NVIC IPR): SD's per-byte SetPriority loop
+            // erased IPR22 (strb to IPR21 zeroed it), failing the BL
+            // validator and reset-looping the full boot chain
+            // (docs/cpu_bug.md #6). Word writes (size >= 4) keep the legacy
+            // offset-shift behavior; unaligned word stores do not occur.
             let v = self.read(sys, addr, 4);
-            value = (value << 8 * byte_offset) | (v & (0xFFFF_FFFF >> (32 - 8 * byte_offset)));
+            if _size == 1 || _size == 2 {
+                let size = _size as u64;
+                let lane_mask = (((1u64 << (8 * size)) - 1) << (8 * byte_offset)) as u32;
+                value = (value << 8 * byte_offset) | (v & !lane_mask);
+            } else {
+                value = (value << 8 * byte_offset) | (v & (0xFFFF_FFFF >> (32 - 8 * byte_offset)));
+            }
         }
         if Self::NVIC_REGS_BASE <= addr && addr < Self::NVIC_REGS_END {
             self.nvic.borrow_mut().write(sys, addr - Self::NVIC_REGS_BASE, value);
@@ -598,6 +612,24 @@ mod svd_tests {
         assert_eq!(sys.p.read(&sys, 0xE000E403, 1) & 0xFF, 0x04);
         assert_eq!(sys.p.read(&sys, 0xE000E402, 2) & 0xFFFF, 0x0403);
         assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x04030201);
+    }
+
+    #[test]
+    fn subword_writes_preserve_upper_lanes() {
+        // Regression (docs/cpu_bug.md #6): the byte-merge in write() kept
+        // only lanes BELOW the written byte, zeroing upper lanes in the
+        // word handed to full-word-unpacking models (NVIC IPR). SD's
+        // per-byte SetPriority loop wrote IPR22=0xC0 then IPR21=0xC0 and
+        // the second store erased IPR22 — the BL IPR22 validator then
+        // failed every pass and the full boot chain reset-looped.
+        let sys = crate::system::test_dummy_system();
+        sys.p.write(&sys, 0xE000E414, 4, 0x11223344); // IPR20..23
+        sys.p.write(&sys, 0xE000E416, 1, 0xC0); // IPR22
+        assert_eq!(sys.p.read(&sys, 0xE000E414, 4), 0x11C03344, "strb IPR22 keeps IPR23");
+        sys.p.write(&sys, 0xE000E415, 1, 0xA0); // IPR21 must not erase IPR22
+        assert_eq!(sys.p.read(&sys, 0xE000E414, 4), 0x11C0A044, "strb IPR21 keeps IPR22/IPR23");
+        sys.p.write(&sys, 0xE000E414, 2, 0xBEEF); // halfword IPR20/21
+        assert_eq!(sys.p.read(&sys, 0xE000E414, 4), 0x11C0BEEF, "strh keeps upper lanes");
     }
     #[test]
     fn hardcoded_map_matches_svd_bases() {

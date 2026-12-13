@@ -600,8 +600,17 @@ impl Cpu {
         // values — a PendSV task switch updates PSP mid-handler). The FP
         // variants (ED/E9) select the same bank as their FType=1 twins;
         // F1/E1 always unstack from MSP (handler mode runs on MSP).
+        // For MSP the base is read_msp(), NOT the raw bank: in handler mode
+        // the bank is only synced at entry/return while push/pop move r13
+        // freely, so it goes stale (a nested return leaves it at the inner
+        // frame's top). Silicon has no separate MSP bank in handler mode —
+        // MSP IS the current SP (r13), and CODAL's scheduler relies on the
+        // pop-{pc} EXC_RETURN path unstacking the frame at the SP its own
+        // ldmia just restored (docs/cpu_bug.md #5). PSP has no such drift:
+        // it is not the active SP in handler mode and MSR PSP updates the
+        // bank itself, so the bank stays authoritative.
         let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
-        let mut sp = if to_psp { self.regs.psp } else { self.regs.msp };
+        let mut sp = if to_psp { self.regs.psp } else { self.read_msp() };
         // Pop the returning entry's saved state first (its IT/FP context is
         // done; the outer frame owns the model FP state again). The FP pop
         // is unconditional: every take pushes exactly one save, so every
@@ -667,8 +676,9 @@ impl Cpu {
             self.fault = Some(CpuFault { pc, op1: 0xDEAD, op2: 0, len: 2 });
             return false;
         }
-        // In handler mode r13 == MSP; if returning to MSP it must match.
-        // (If a buggy handler moved MSP, trust the bank per ARM.)
+        // In handler mode r13 == MSP by definition (read_msp); the unstack
+        // base above already came from there. (The raw MSP bank is a model
+        // artifact, synced only at entry/return — see the note at `sp`.)
         let r0 = mem.read32(sp);
         let r1 = mem.read32(sp.wrapping_add(4));
         let r2 = mem.read32(sp.wrapping_add(8));

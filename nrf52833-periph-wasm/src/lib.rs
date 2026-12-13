@@ -1560,7 +1560,32 @@ impl WasmCpu {
     pub fn spis_exchange(&mut self, base: u32, mosi: &[u8]) -> Vec<u8> {
         crate::peripherals::twim_nrf::spis_exchange(sys(), &mut self.mem, base, mosi)
     }
-    pub fn reset_cpu(&mut self, sp: u32, pc: u32) { self.cpu.reset(sp, pc); }
+    pub fn reset_cpu(&mut self, sp: u32, pc: u32) {
+        self.cpu.reset(sp, pc);
+        // System-reset core state: silicon clears NVIC (enabled/pending/
+        // active/priorities), SCB.VTOR and MWU (regions/events) on
+        // SYSRESETREQ/WDT reset, while guest RAM/flash contents survive.
+        // Without this, an IRQ left pending+enabled by the pre-reset image
+        // fires instantly in the post-reset one — the full-chain boot
+        // blocker (BL-pass MWU pending into MBR pass 2; docs/cpu_bug.md #6).
+        // Peripheral register files beyond MWU are NOT reset here (drivers
+        // re-init their devices after reset like on silicon; their stale
+        // INTEN bits can pend into the NVIC but ISER is clear, so nothing
+        // delivers until firmware re-enables an IRQ explicitly).
+        let s = sys();
+        *s.p.nvic.borrow_mut() = crate::peripherals::nvic::Nvic::default();
+        s.p.write(s, 0xE000_ED08, 4, 0); // SCB.VTOR reset value
+        for slot in &s.p.peripherals {
+            if slot.start == 0x4002_0000 {
+                if let Ok(mut b) = slot.peripheral.try_borrow_mut() {
+                    if let Some(m) = b.as_any_mut().downcast_mut::<crate::peripherals::mwu_nrf::MwuNrf>() {
+                        *m = Default::default();
+                    }
+                }
+            }
+        }
+        crate::system::mwu_set_armed(false);
+    }
     pub fn set_deliver_irqs(&mut self, v: bool) { self.cpu.deliver_irqs = v; }
     pub fn sleeping(&self) -> bool { self.cpu.sleeping }
     pub fn wake(&mut self) { self.cpu.sleeping = false; }

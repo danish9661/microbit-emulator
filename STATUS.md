@@ -67,7 +67,7 @@ Thumb bit (§2, broke MBR→SD returns), subword peripheral reads
 shifting the wrong way (§3) — see `docs/cpu_bug.md` + regression
 tests (`exception_svc_stacks_even_return_pc`, `subword_reads_shift_down`).
 
-## 3. Tests — 269 green (`cargo test`)
+## 3. Tests — 289 green (`cargo test`)
 
 - 123 cpu (`src/cpu/tests.rs`: 123 listed = 27 GCC-built firmware
   proofs incl. `matrix_nrf` + handshake/marker/2nd-run checks —
@@ -492,7 +492,18 @@ beyond proof-level driving remain future work.
    smiley dive (same `0x303a8` epilogue), firmware-constructed (every
    step ARM-correct, memory exact, multi-switch success precedes it).
    South/West in-sequence unreachable (fiber dead at East); singles
-   prove S/W renders. Probe lessons: `matrix_state()` returns a
+   prove S/W renders.
+   CORRECTION 2026-12-11 (P165, WITHDRAWS the firmware-fragility
+   verdict above and P156/P158/P159 alike): step(1) replay showed the
+   stacked frame at the crashing pop was CORRECT (PC=0x37ae2) — the
+   emulator unstacked from the stale MSP bank (0x2001fe80, left by a
+   nested TIMER3 return) instead of current SP (0x2001ff50).
+   `exception_return` now unstacks MSP returns from `read_msp()`
+   (docs/cpu_bug.md #5). Rotation sequences N->E->S->W->N... and
+   scroll loops at batch 200/2000/20000 over 400M virtual
+   instructions, zero faults; `run_mc_matrix.mjs` asserts in-order
+   sequencing + no entered HardFault on every preset. South/West
+   in-sequence ARE reached. Probe lessons: `matrix_state()` returns a
    TypedArray (`filter(x!==...)` keeps zeros — wrap `Array.from`);
    persistence windows need ≥25M steps (5-row frame ≈1M); detect
    entered faults via IPSR, not `fault_pc()`.
@@ -648,7 +659,25 @@ beyond proof-level driving remain future work.
      are pre-STARTTX firmware-side (P49 `&c` reuse / P53i) — no model
      change indicated, no trait change ever. (P67 older closure +
      P49/`0x2001FEC7`/holes-19-39-59-79 forensics kept below.)
- 3. **Bootloader full chain — PARKED, stays parked.** Direct-app boot
+ 3. **Bootloader full chain — CLOSED 2026-12-11 (P165).** The full
+    MBR→BL→SD(binary)→app chain now boots from the image reset vector
+    with NO seeding: MPY banner+REPL and MC arrow proven
+    (`demo/parts/ble_lang/run_chain_boot.mjs`, `test:chain`). The
+    blockers were four emulator bugs, none of them silicon-state
+    invention: (a) subword peripheral writes zeroed upper lanes, so
+    SD's per-byte SetPriority erased IPR22 and BL's validator
+    reset-looped (cpu_bug #6); (b) Thumb-2 extend-with-rotate faulted
+    (cpu_bug #7); (c) `reset_cpu` kept pre-reset NVIC/MWU state, so a
+    stale MWU pending fired in MBR pass 2 (now silicon reset state:
+    NVIC default, VTOR=0, MWU cleared); (d) GPREGRET/2 reset to 0xFF,
+    making BL's cold-boot `GPREGRET & 0xB1` DFU gate always fire (now
+    POR 0x00). Plus: SVCs whose VTOR points at the real MBR/SD/BL
+    handler (0xAA4/0x1AEAC/0x7B51C) fall through to the matched SD
+    binary (BL was built against a different S132 SVC numbering than
+    the apps; direct-app boots keep model interception). P68's
+    "pass 2 bypasses validation" was the seeded-IPR22 artifact.
+    Historical park text below kept for the record. Original header:
+    **Bootloader full chain — PARKED, stays parked.** Direct-app boot
     is the recipe; the full MBR→BL→SD→app chain needs SD-synthesized
     NVIC priorities (inventing silicon state) AND a reason to believe
     pass 2 reaches BL at all (P68: MBR→app-direct bypasses validation).
