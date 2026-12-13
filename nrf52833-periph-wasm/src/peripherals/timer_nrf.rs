@@ -75,12 +75,8 @@ impl TimerNrf {
         self.check_compare_m(sys, &self.masked_ccs());
     }
     fn check_compare_m(&mut self, sys: &System, mccs: &[u32; 6]) {
-        // Snapshot the counter: a COMPARE_CLEAR short resets it to 0
-        // mid-loop, and channels with CC==0 must not spuriously match
-        // against the reset value (silicon reaches CC==0 only on wrap).
-        let counter = self.counter;
         for i in 0..6 {
-            if counter == mccs[i] {
+            if self.counter == mccs[i] {
                 self.ev_compare[i] = true;
                 self.cmp_pulses[i] += 1;
                 if self.intenset & (1 << (16 + i)) != 0 {

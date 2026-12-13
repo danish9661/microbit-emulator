@@ -210,9 +210,20 @@ impl Peripheral for Nvmc {
 /// &mut self and never needs this path; only cross-cutting callers
 /// (take/complete/queries) do.
 fn with_nvmc<R>(sys: &System, f: impl FnOnce(&mut Nvmc) -> R) -> Option<R> {
-    let i = sys.p.slot_idx(0x4001_E000)?;
-    let mut b = sys.p.peripherals[i].peripheral.try_borrow_mut().ok()?;
-    b.as_any_mut().downcast_mut::<Nvmc>().map(f)
+    for slot in &sys.p.peripherals {
+        if slot.start == 0x4001_E000 {
+            let b = match slot.peripheral.try_borrow_mut() {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let mut b = b;
+            if let Some(n) = b.as_any_mut().downcast_mut::<Nvmc>() {
+                return Some(f(n));
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// Take a staged erase (page base, or 0xFFFF_FFFF for ERASEALL).

@@ -471,6 +471,7 @@ impl Peripherals {
                 a.downcast_mut::<clock_nrf::ClockPower>().is_some()
                     || a.downcast_mut::<gpiote_nrf::Gpiote>().is_some()
                     || a.downcast_mut::<ppi_nrf::Ppi>().is_some()
+                    || a.downcast_mut::<pwm_nrf::PwmNrf>().is_some()
                     || a.downcast_mut::<qdec_nrf::QdecNrf>().is_some()
                     || a.downcast_mut::<rtc_nrf::RtcNrf>().is_some()
                     || a.downcast_mut::<SysTick>().is_some()
@@ -507,18 +508,6 @@ impl Peripherals {
             .binary_search_by_key(&addr, |p| p.start)
             .map_or_else(|e| e.checked_sub(1), |v| Some(v));
         index.filter(|&i| addr <= self.peripherals[i].end)
-    }
-
-    /// Slot index by exact base address (binary search; slots are
-    /// start-sorted by finish_registration). Host take_*/complete_*
-    /// helpers run per pump — avoid linear scans from slot 0 there.
-    pub fn slot_idx(&self, start: u32) -> Option<usize> {
-        let i = self.peripherals.partition_point(|s| s.start < start);
-        if i < self.peripherals.len() && self.peripherals[i].start == start {
-            Some(i)
-        } else {
-            None
-        }
     }
 
     fn get_peripheral<T>(slots: &[PeripheralSlot<T>], addr: u32) -> Option<&PeripheralSlot<T>> {
@@ -735,9 +724,12 @@ mod svd_tests {
             0x4001_1000, // RTC1
             0x4001_2000, // QDEC advance
             0x4001_A000, 0x4001_B000, // TIMER3-4
+            0x4001_C000, // PWM0 advance (timed model, Lane F)
             0x4001_F000, // PPI tick
+            0x4002_1000, 0x4002_2000, // PWM1-2 advance
             0x4002_3000, // SPIM2 (Twim poll_nack)
             0x4002_4000, // RTC2
+            0x4002_D000, // PWM3 advance
             0x4002_F000, // SPIM3 (Twim poll_nack)
             0xE000_E010, // SysTick advance
         ];

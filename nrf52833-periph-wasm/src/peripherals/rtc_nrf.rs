@@ -52,12 +52,6 @@ impl RtcNrf {
         // acc8 = frac + elapsed*8, one counter step per 15625*(presc+1).
         let denom = 15625u64 * (self.prescaler as u64 + 1);
         let total = self.frac.wrapping_add(elapsed.wrapping_mul(8));
-        // Fast path (Lane H): no whole LF tick yet — skip the u64
-        // division/modulo (remaining would be 0, frac would be total).
-        if total < denom {
-            self.frac = total;
-            return;
-        }
         let mut remaining = total / denom;
         self.frac = total % denom;
         if remaining == 0 { return; }
@@ -152,15 +146,7 @@ impl Peripheral for RtcNrf {
             _ => {}
         }
     }
-    fn tick(&mut self, sys: &System) {
-        // Fast path (Lane H): a stopped RTC cannot advance; TASKS_START
-        // re-stamps last_tick and every read/write enters via
-        // advance(), so skipping the clock load here changes nothing.
-        if !self.running {
-            return;
-        }
-        self.advance(sys);
-    }
+    fn tick(&mut self, sys: &System) { self.advance(sys); }
 }
 
 #[cfg(test)]
