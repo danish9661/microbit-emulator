@@ -22,21 +22,21 @@ use super::Peripheral;
 /// SEQ1.CNT>0 (pair playback); pair / SEQ0-only-streaming completions
 /// count LOOP repetitions; LOOP.CNT==0 is play-once (done after the
 /// final sequence). Repetitions remaining — and LOOPSDONE_SEQSTARTn
-/// shorts at exhaustion — arm a pending_restart that is RECORDED but
-/// NOT fired on the guest's SEQEND-clear refill write: firing it there
-/// re-latches SEQEND inside the refill IRQ and tail-chains the CODAL
-/// speaker handler forever under instant completion (thread starved,
-/// `audio.play(wait=False)` itself never returns — measured fresh-boot
-/// and in-audit, 2026-12-12). Recorded-not-fired stalls streaming
-/// (`wait=True` completion is the open timed-cadence item, blocked on
-/// the CPU exception-return tail-chain path — see FEATURES) but keeps
-/// the guest alive and REPL-responsive. (History: plain instant
-/// completion stalled the speaker after its first buffer pair — SEQ1
-/// never auto-played and no restart path existed; fully-timed
-/// SEQEND/PERIODEND cadence faulted its ISR via completion cascades
-/// inside SEQ.PTR programming writes.) SHORTS: SEQENDn_STOP and
-/// LOOPSDONE_STOP halt with STOPPED immediately; LOOPSDONE_SEQSTARTn
-/// restarts are recorded-not-fired as above. NEXTSTEP on the active (or most
+/// shorts at exhaustion — arm a pending_restart executed when the
+/// guest clears the matching SEQEND event in its refill IRQ (the
+/// instant-model stand-in for hardware time between buffer plays) —
+/// EXCEPT on PWM1 (CODAL speaker), where restarts stay recorded-only:
+/// firing them re-latches SEQEND inside the speaker refill IRQ and
+/// tail-chains the handler forever under instant completion (thread
+/// starved, `audio.play(wait=False)` never returns — measured), and
+/// tick-delayed firing desyncs its ManagedBuffer pool (synth-pull
+/// BusFault — A/B measured). Other instances (display brightness PWM)
+/// require fire-on-clear for continuous SEQ playback (MakeCode matrix
+/// all-dark recorded-only — measured/bisected 2026-12-13).
+/// (`wait=True` speaker completion remains the open timed-cadence
+/// item, blocked on guest-pool serialization — see FEATURES.)
+/// SHORTS: SEQENDn_STOP and LOOPSDONE_STOP halt with STOPPED
+/// immediately; LOOPSDONE_SEQSTARTn restarts deferred as above. NEXTSTEP on the active (or most
 /// recent) sequence latches another SEQEND+PWMPERIODEND; on idle it
 /// is a no-op. SEQ/PSEL registers store for readback (waveform bytes
 /// stay driver-side, like every DMA pump; duty readback is the
@@ -65,6 +65,12 @@ pub struct PwmNrf {
     /// fired (see tick()/model doc: firing desyncs the CODAL speaker's
     /// ManagedBuffer pool).
     pending_restart: Option<usize>,
+    /// Speaker instance (PWM1): deferred restarts are recorded-only.
+    /// Firing them desyncs the CODAL speaker's ManagedBuffer pool and
+    /// tail-chains its refill IRQ (measured); other instances (e.g.
+    /// display brightness PWM) keep fire-on-clear, which their drivers
+    /// require for continuous SEQ playback (MakeCode matrix measured).
+    recorded_only: bool,
     seq_ptr: [u32; 2],
     seq_cnt: [u32; 2],
     seq_refresh: [u32; 2],
@@ -93,7 +99,7 @@ impl PwmNrf {
             ev_periodend: false, ev_loopsdone: false, intenset: 0, shorts: 0,
             mode: 0, countertop: 0, prescaler: 0, decoder: 0, loopcnt: 0,
             loop_remaining: 0, active_seq: None, last_seq: None,
-            pending_restart: None,
+            pending_restart: None, recorded_only: name == "PWM1",
             seq_ptr: [0; 2], seq_cnt: [0; 2], seq_refresh: [0; 2],
             seq_enddelay: [0; 2], pselout: [0xFFFF_FFFF; 4],
             duty_bp: 0,
@@ -150,18 +156,6 @@ impl PwmNrf {
     /// LOOPSDONE_SEQSTART short at exhaustion) arm pending_restart,
     /// fired from tick() one buffer duration after the guest clears
     /// the matching SEQEND event in its refill IRQ (see write()/tick()).
-    /// One PWM period in core ticks: COUNTERTOP PWM ticks (x2 in
-    /// UpAndDown), PWM tick = 4<<PRESCALER core ticks (16MHz from the
-    /// 64MHz core). Matches freq_hz's period definition.
-    fn period_core_ticks(&self) -> u64 {
-        let top = (self.countertop & 0x7FFF) as u64;
-        if top == 0 { return 0; }
-        let ticks = if self.mode & 1 == 1 { top * 2 } else { top };
-        ticks * (4u64 << (self.prescaler & 7))
-    }
-    fn seq_duration(&self, n: usize) -> u64 {
-        self.seq_cnt[n] as u64 * self.period_core_ticks()
-    }
     fn seqstart(&mut self, sys: &System, n: usize) {
         self.active_seq = Some(n);
         self.last_seq = Some(n);
@@ -356,8 +350,16 @@ impl Peripheral for PwmNrf {
                 if value == 0 {
                     let n = ((offset - 0x110) >> 2) as usize;
                     self.ev_seqend[n] = false;
-                    // Deferred restart stays recorded-only (see tick()):
-                    // never fire here either.
+                    // Fire-on-clear for non-speaker instances; PWM1
+                    // (CODAL speaker) stays recorded-only (see field doc).
+                    let trigger = !self.recorded_only && match self.pending_restart {
+                        Some(0) => n == 1 || (self.seq_cnt[1] == 0 && n == 0),
+                        _ => false,
+                    };
+                    if trigger {
+                        self.pending_restart = None;
+                        self.seqstart(sys, 0);
+                    }
                 }
             }
             0x118 => if value == 0 { self.ev_periodend = false; }
@@ -381,16 +383,6 @@ impl Peripheral for PwmNrf {
             }
             _ => {}
         }
-    }
-    fn tick(&mut self, sys: &System) {
-        // Deferred restarts stay recorded-only: firing them (on the
-        // SEQEND clear or from tick one buffer later) desyncs the CODAL
-        // speaker's ManagedBuffer pool and HardFaults the synth pull in
-        // music.play(wait=False) (A/B measured 2026-12-13: tick fire ->
-        // precise BusFault, PC 0x522ae, BFAR 0x200699cb; disabled ->
-        // audio/music/mic all return). wait=True completion needs the
-        // owner CPU/audio-model work documented in FEATURES.
-        let _ = sys;
     }
 }
 
@@ -511,32 +503,24 @@ mod tests {
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 0, "2/3 reps: no LOOPSDONE yet");
         sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0 #3
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "3/3 reps: LOOPSDONE latched");
-        // Deferred restart fires from tick() one buffer duration after
-        // the refill clear — never on the clear itself (firing there
-        // re-latches SEQEND inside the guest refill IRQ and tail-chains
-        // the CODAL speaker handler forever: thread starved,
-        // audio.play(wait=False) never returns — fresh-boot measured).
-        let _g = crate::system::lock_boot();
+        // Deferred restart (non-speaker instance): pair completion arms
+        // it; the guest's SEQEND1 clear (refill point) fires it and
+        // relatches SEQEND0. PWM1 (speaker) is recorded-only instead
+        // (see PwmNrf::recorded_only) — that path is covered live by
+        // the audio probes, not here.
         sys.p.write(&sys, 0x4001C524, 4, 4); // SEQ0.CNT
         sys.p.write(&sys, 0x4001C534, 4, 4); // SEQ1.CNT (pair mode)
         sys.p.write(&sys, 0x4001C514, 4, 1); // LOOP.CNT=1
         sys.p.write(&sys, 0x4001C11C, 4, 0); // clear LOOPSDONE
         sys.p.write(&sys, 0x4001C110, 4, 0); // clear SEQEND0
         sys.p.write(&sys, 0x4001C114, 4, 0); // clear SEQEND1 (no pending yet)
-        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes, LOOPSDONE, restart recorded
+        sys.p.write(&sys, 0x4001C008, 4, 1); // SEQSTART0: pair completes, LOOPSDONE, restart armed
         assert_eq!(sys.p.read(&sys, 0x4001C11C, 4), 1, "pair done: LOOPSDONE");
         assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "pair done: SEQEND0 latched");
         sys.p.write(&sys, 0x4001C110, 4, 0); // guest irq clears SEQEND0 (refill slot 0)
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no restart on SEQEND0 clear");
-        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1)
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no relatch on SEQEND clears (cadence timer armed)");
-        assert_eq!(sys.p.read(&sys, 0x4001C114, 4), 0, "SEQEND1 stays cleared");
-        // Recorded-only: no relatch even after the pair duration passes
-        // and the host ticks (firing desyncs the speaker pool, A/B above).
-        crate::system::INSTRUCTION_COUNT.fetch_add(4000, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "recorded-not-fired: no relatch after time");
-        assert_eq!(sys.p.read(&sys, 0x4001C114, 4), 0, "SEQEND1 stays cleared");
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 0, "no restart on SEQEND0 clear in pair mode");
+        sys.p.write(&sys, 0x4001C114, 4, 0); // guest irq clears SEQEND1 (refill slot 1) -> restart
+        assert_eq!(sys.p.read(&sys, 0x4001C110, 4), 1, "deferred restart relatches SEQEND0");
     }
     #[test]
     fn freq_hz_from_config_registers() {

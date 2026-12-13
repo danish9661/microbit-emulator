@@ -6,13 +6,12 @@ use super::Peripheral;
 /// channel whose event fires its task register AND its FORK task
 /// register (SVD FORK[%s] at 0x910+4n — the second task endpoint per
 /// channel; the old "no FORK" note predates the SVD read and was wrong).
-/// Non-TIMER endpoints are edge-triggered on the event register
-/// (once per set; firmware clears the event as usual). TIMER COMPARE
-/// endpoints dispatch on the per-match pulse counter instead: silicon
-/// PPI sees one pulse per compare match even while EVENTS_COMPARE
-/// stays latched set (PPI-only scan timers never clear it — the
-/// register-edge model fired once and the scan halted; pin-switch
-/// long-run wedge, audit AN1=0).
+/// Edge-triggered on the event register (once per set; firmware clears
+/// the event as usual). NOTE: TIMER COMPARE channels whose firmware
+/// never clears EVENTS_COMPARE (e.g. CODAL's TIMER2->SAADC SAMPLE scan)
+/// therefore fire only once per latch set with this model; per-match
+/// pulse dispatch was implemented, measured against CODAL display boot
+/// (all-dark matrix) and reverted — see FEATURES Edge connector.
 /// Without this, SDK examples routing TIMER->GPIOTE stall.
 pub struct Ppi {
     chen: u32,
@@ -21,13 +20,11 @@ pub struct Ppi {
     fork: [u32; 32], // FORK[%s].TEP at 0x910+4n (SVD dim 32; only 0..19 can fire — 20 channels)
     chg: [u32; 6],
     last: [bool; 20],
-    /// Last TIMER COMPARE pulse count seen per channel (pulse dispatch).
-    last_pulse: [u64; 20],
 }
 
 impl Default for Ppi {
     fn default() -> Self {
-        Self { chen: 0, eep: [0; 20], tep: [0; 20], fork: [0; 32], chg: [0; 6], last: [false; 20], last_pulse: [0; 20] }
+        Self { chen: 0, eep: [0; 20], tep: [0; 20], fork: [0; 32], chg: [0; 6], last: [false; 20], }
     }
 }
 
@@ -49,30 +46,10 @@ impl Peripheral for Ppi {
         for ch in 0..20 {
             if self.chen & (1 << ch) == 0 {
                 self.last[ch] = false;
-                // Keep the pulse baseline current while disabled so
-                // re-enabling a channel does not retro-fire on matches
-                // that pulsed before it was enabled (silicon: the
-                // pulse is gone once missed).
-                if let Some(p) = crate::peripherals::timer_nrf::compare_pulses_at(sys, self.eep[ch]) {
-                    self.last_pulse[ch] = p;
-                }
                 continue;
             }
             let (eep, tep) = (self.eep[ch], self.tep[ch]);
             if eep == 0 || tep == 0 || in_ppi(eep) || in_ppi(tep) {
-                continue;
-            }
-            // TIMER COMPARE endpoint: dispatch per match pulse, even
-            // while the EVENTS latch stays set (see module doc).
-            if let Some(p) = crate::peripherals::timer_nrf::compare_pulses_at(sys, eep) {
-                if p != self.last_pulse[ch] {
-                    self.last_pulse[ch] = p;
-                    sys.p.write(sys, tep, 4, 1);
-                    let fork = self.fork[ch];
-                    if fork != 0 && !in_ppi(fork) {
-                        sys.p.write(sys, fork, 4, 1);
-                    }
-                }
                 continue;
             }
             if sys.p.read(sys, eep, 4) != 0 {
@@ -163,42 +140,36 @@ mod tests {
         assert!(sys.p.gpio.borrow().read_output_pin(0, 21), "PPI dispatched COMPARE->OUT");
     }
     #[test]
-    fn timer_compare_pulses_dispatch_while_event_latched() {
-        // Regression (pin-switch AN1=0): CODAL's SAADC scan timer
-        // (TIMER2, COMPARE0_CLEAR short, event never SW-cleared)
-        // pulses PPI->SAADC SAMPLE per match. Register-edge dispatch
-        // fired once and the scan halted; pulse dispatch fires per
-        // match while EVENTS_COMPARE0 remains latched at 1.
+    fn timer_compare_register_edge_fires_once_while_latched() {
+        // Current documented behaviour (reverted pulse dispatch broke
+        // CODAL display boot — see module doc): a TIMER COMPARE channel
+        // whose firmware never clears EVENTS_COMPARE fires once (the
+        // latch edge), then stays latched. SAADC SAMPLE staging proves
+        // exactly one dispatch across multiple match periods.
         use crate::system::{lock_boot, test_dummy_system};
         let _g = lock_boot();
         let sys = test_dummy_system();
-        // GPIOTE CH0 = task mode OUT on P0.21 (toggles per dispatch).
-        sys.p.write(&sys, 0x40006510, 4, 3 | (21 << 8));
-        // TIMER0: CC0=2, COMPARE0_CLEAR short (periodic), START.
-        sys.p.write(&sys, 0x40008540, 4, 2);
-        sys.p.write(&sys, 0x40008200, 4, 1 << 0);
-        sys.p.write(&sys, 0x40008000, 4, 1);
-        // PPI CH0: EEP=TIMER0 COMPARE0, TEP=GPIOTE OUT0, enable.
-        sys.p.write(&sys, 0x4001F510, 4, 0x40008140);
-        sys.p.write(&sys, 0x4001F514, 4, 0x40006000);
+        sys.p.write(&sys, 0x4000762C, 4, 0x20002000);
+        sys.p.write(&sys, 0x40007630, 4, 1);
+        sys.p.write(&sys, 0x40007500, 4, 1);
+        sys.p.write(&sys, 0x40007000, 4, 1);
+        sys.p.write(&sys, 0x40008540, 4, 2); // TIMER0 CC0=2
+        sys.p.write(&sys, 0x40008200, 4, 1 << 0); // COMPARE0_CLEAR short
+        sys.p.write(&sys, 0x40008000, 4, 1); // START
+        sys.p.write(&sys, 0x4001F510, 4, 0x40008140); // CH0 EEP=TIMER0 COMPARE0
+        sys.p.write(&sys, 0x4001F514, 4, 0x40007004); // TEP=SAADC SAMPLE
         sys.p.write(&sys, 0x4001F504, 4, 1);
-        let pin = |sys: &crate::system::System| sys.p.gpio.borrow().read_output_pin(0, 21);
-        assert!(!pin(&sys), "starts low");
-        // Three match periods: pin toggles low->high->low->high.
-        for want in [true, false, true] {
-            crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+        let mut takes = 0;
+        for _ in 0..6 {
+            crate::system::INSTRUCTION_COUNT.fetch_add(2000, std::sync::atomic::Ordering::Relaxed);
             sys.tick();
-            assert_eq!(pin(&sys), want, "one toggle per compare pulse");
-            assert_eq!(sys.p.read(&sys, 0x40008140, 4), 1, "event latch stays set throughout");
+            if let Some((_ptr, amt)) = crate::peripherals::saadc_nrf::take_result(&sys) {
+                crate::peripherals::saadc_nrf::complete_result(&sys, amt);
+                takes += 1;
+            }
         }
-        // Disable syncs the baseline: matches while disabled do not
-        // retro-fire on re-enable.
-        sys.p.write(&sys, 0x4001F508, 4, 1); // CHENCLR0
-        crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
-        sys.tick();
-        sys.p.write(&sys, 0x4001F504, 4, 1); // CHENSET0 again
-        sys.tick();
-        assert!(pin(&sys), "no retro-fire after re-enable");
+        assert_eq!(takes, 1, "register-edge fires once while latch stays set, takes={takes}");
+        assert_eq!(sys.p.read(&sys, 0x40008140, 4), 1, "event latch stays set throughout");
     }
     #[test]
     fn group_enable_disable() {
