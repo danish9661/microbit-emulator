@@ -439,8 +439,13 @@ impl WasmSystem {
 
     pub fn tick(&self) {
         let p = self.p.clone();
-        for slot in &p.peripherals {
-            slot.peripheral.borrow_mut().tick(self);
+        // Only slots whose concrete type overrides Peripheral::tick
+        // (registry built in Peripherals::finish_registration); all
+        // other slots ran the trait-default no-op, so skipping their
+        // RefCell borrow + vtable call is semantics-identical and
+        // keeps the relative order of the ticking slots unchanged.
+        for &idx in &p.tick_slots {
+            p.peripherals[idx as usize].peripheral.borrow_mut().tick(self);
         }
         p.nvic.borrow_mut().maybe_set_systick_intr_pending();
     }

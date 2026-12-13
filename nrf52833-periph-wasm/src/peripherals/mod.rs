@@ -64,6 +64,17 @@ pub struct Peripherals {
     pub(crate) peripherals: Vec<PeripheralSlot<RefCell<Box<dyn Peripheral>>>>,
     pub nvic: RefCell<nvic::Nvic>,
     pub gpio: RefCell<GpioPorts>,
+    /// Indices (into `peripherals`, ascending = registration order)
+    /// whose concrete type overrides `Peripheral::tick`. Computed once
+    /// in `finish_registration`; `System::tick` iterates only these.
+    /// Every other slot's tick is the trait-default no-op, so skipping
+    /// it is semantics-identical (and preserves relative tick order:
+    /// TIMERs still tick before PPI, etc.). Adding a `tick()` override
+    /// to a peripheral REQUIRES adding its type in `finish_registration`.
+    pub(crate) tick_slots: Vec<u32>,
+    /// Cached index of the SAADC slot (`u32::MAX` when absent), so the
+    /// per-pump `take_result`/`complete_result` helpers need no scan.
+    pub(crate) saadc_slot: u32,
 }
 
 impl Peripherals {
@@ -277,6 +288,8 @@ impl Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
             gpio: RefCell::new(gpio),
+            tick_slots: Vec::new(),
+            saadc_slot: u32::MAX,
         };
         let svd_map: HashMap<&str, &PeripheralInfo> = device.peripherals.iter()
             .filter_map(|p| match p {
@@ -361,6 +374,8 @@ impl Peripherals {
             peripherals: Vec::new(),
             nvic: RefCell::new(nvic::Nvic::default()),
             gpio: RefCell::new(gpio),
+            tick_slots: Vec::new(),
+            saadc_slot: u32::MAX,
         };
         // nRF52833 map (Product Specification). CLOCK+POWER share 0x40000000.
         let regs: Vec<(u32, u32, &str)> = vec![
@@ -441,6 +456,57 @@ impl Peripherals {
             assert!(p1.end <= p2.start, "Overlap: 0x{:08x}-0x{:08x} vs 0x{:08x}-0x{:08x}",
                 p1.start, p1.end, p2.start, p2.end);
         }
+        // Tick registry (Lane H): concrete types that override
+        // `Peripheral::tick`. Detected by downcast at registration so
+        // the list follows the type, not a hand-maintained address
+        // table (SVD and hardcoded maps share this path). A test pins
+        // the exact new_wasm tick-slot bases.
+        self.tick_slots = self
+            .peripherals
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| {
+                let mut b = slot.peripheral.borrow_mut();
+                let a: &mut dyn std::any::Any = b.as_any_mut();
+                a.downcast_mut::<clock_nrf::ClockPower>().is_some()
+                    || a.downcast_mut::<gpiote_nrf::Gpiote>().is_some()
+                    || a.downcast_mut::<ppi_nrf::Ppi>().is_some()
+                    || a.downcast_mut::<qdec_nrf::QdecNrf>().is_some()
+                    || a.downcast_mut::<rtc_nrf::RtcNrf>().is_some()
+                    || a.downcast_mut::<SysTick>().is_some()
+                    || a.downcast_mut::<timer_nrf::TimerNrf>().is_some()
+                    || a.downcast_mut::<twim_nrf::Twim>().is_some()
+                    || a.downcast_mut::<wdt_nrf::WdtNrf>().is_some()
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        self.saadc_slot = self
+            .peripherals
+            .iter()
+            .position(|s| s.start == 0x4000_7000)
+            .map(|i| i as u32)
+            .unwrap_or(u32::MAX);
+    }
+
+    /// Cached SAADC slot index (see `saadc_slot` field).
+    pub(crate) fn saadc_slot(&self) -> Option<usize> {
+        if self.saadc_slot == u32::MAX {
+            None
+        } else {
+            Some(self.saadc_slot as usize)
+        }
+    }
+
+    /// Index of the slot owning `addr` (same decode as `get_peripheral`:
+    /// binary search by start, `addr <= end`). For hot paths that
+    /// resolve an address once and then borrow the slot directly
+    /// (PPI endpoint dispatch); cold paths keep using read/write.
+    pub(crate) fn slot_index_for(&self, addr: u32) -> Option<usize> {
+        let index = self
+            .peripherals
+            .binary_search_by_key(&addr, |p| p.start)
+            .map_or_else(|e| e.checked_sub(1), |v| Some(v));
+        index.filter(|&i| addr <= self.peripherals[i].end)
     }
 
     fn get_peripheral<T>(slots: &[PeripheralSlot<T>], addr: u32) -> Option<&PeripheralSlot<T>> {
@@ -634,6 +700,53 @@ mod svd_tests {
         sys.p.write(&sys, 0xE000E402, 2, 0x1234); // halfword lanes 2-3
         assert_eq!(sys.p.read(&sys, 0xE000E400, 4), 0x1234_11EF, "upper halfword preserves lanes 0,1");
     }
+    #[test]
+    fn tick_slots_are_exactly_the_tick_overriders() {
+        // Lane H tick registry: System::tick calls only these slots.
+        // The list must be exactly the concrete types overriding
+        // Peripheral::tick (grep `fn tick` in peripherals/): CLOCK
+        // (poll_ct), TWIM0/1 + SPIM2/3 (poll_nack, all Twim), GPIOTE
+        // (poll), TIMER0-4, RTC0-2, WDT, QDEC, PPI, SysTick. If a
+        // peripheral gains a tick() override, add its type in
+        // finish_registration AND its base here — otherwise its tick
+        // silently never runs.
+        let p = Peripherals::new_wasm(GpioPorts::default(), &ExtDevices::default());
+        let got: Vec<u32> = p.tick_slots.iter().map(|&i| p.peripherals[i as usize].start).collect();
+        let want = vec![
+            0x4000_0000, // CLOCK/POWER poll_ct
+            0x4000_3000, // TWIM0 poll_nack
+            0x4000_4000, // TWIM1 poll_nack
+            0x4000_6000, // GPIOTE poll
+            0x4000_8000, 0x4000_9000, 0x4000_A000, // TIMER0-2
+            0x4000_B000, // RTC0
+            0x4001_0000, // WDT poll
+            0x4001_1000, // RTC1
+            0x4001_2000, // QDEC advance
+            0x4001_A000, 0x4001_B000, // TIMER3-4
+            0x4001_F000, // PPI tick
+            0x4002_3000, // SPIM2 (Twim poll_nack)
+            0x4002_4000, // RTC2
+            0x4002_F000, // SPIM3 (Twim poll_nack)
+            0xE000_E010, // SysTick advance
+        ];
+        assert_eq!(got, want, "tick registry drift (see finish_registration)");
+        // Relative order preserved: ascending indices == sorted bases
+        // (TIMERs before PPI, as in the pre-registry full scan).
+        let mut sorted = p.tick_slots.clone();
+        sorted.sort();
+        assert_eq!(p.tick_slots, sorted);
+        // SVD-built map: SAADC + tick registry present there too.
+        let ps = Peripherals::from_svd(NRF_SVD, GpioPorts::default(), &ExtDevices::default());
+        assert!(ps.saadc_slot().is_some(), "SVD map must cache SAADC slot");
+        assert!(p.saadc_slot().is_some());
+        assert_eq!(p.peripherals[p.saadc_slot().unwrap()].start, 0x4000_7000);
+        // slot_index_for decode matches get_peripheral ownership.
+        assert_eq!(p.slot_index_for(0x4000_7000), p.saadc_slot());
+        assert_eq!(p.slot_index_for(0x4000_8140), p.slot_index_for(0x4000_8000));
+        assert_eq!(p.slot_index_for(0x4001_F510), p.slot_index_for(0x4001_F000));
+        assert_eq!(p.slot_index_for(0x6000_0000), None, "hole above all slots");
+    }
+
     #[test]
     fn hardcoded_map_matches_svd_bases() {
         // Every new_wasm slot start must equal some SVD peripheral base
