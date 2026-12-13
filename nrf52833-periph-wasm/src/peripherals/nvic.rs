@@ -41,6 +41,22 @@ impl Default for Nvic {
 }
 
 impl Nvic {
+    /// SYSRESET state: pending/active/enable bits and priorities return
+    /// to reset values (silicon NVIC reset). Called from
+    /// `WasmCpu::reset_cpu` so a guest SYSRESET (DFU double-tap, watchdog)
+    /// cannot re-fire stale pendings during the next boot's init
+    /// (measured: CP SD init re-fired stale pendings after DFU resets).
+    pub fn reset_state(&mut self) {
+        self.pending = 0;
+        self.pending_reg = [0; REG_WORDS];
+        self.active = [0; REG_WORDS];
+        self.enable = [0; REG_WORDS];
+        self.priority = [0; IRQ_COUNT];
+        self.in_interrupt = false;
+        self.systick_period = None;
+        self.last_systick_trigger = 0;
+    }
+
     /// Map irq to pending_reg index (IRQ-based, no offset)
     fn irq_reg_idx(irq: i32) -> Option<(usize, u32)> {
         if irq < 0 { return None; }

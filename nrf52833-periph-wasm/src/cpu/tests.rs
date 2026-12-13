@@ -2938,6 +2938,27 @@ fn qspi_xip_window_reads_registered_flash() {
 }
 
 #[test]
+fn nvic_reset_state_clears_pending_enable_priority() {
+    // SYSRESET semantics: pending/active/enable/priority return to reset
+    // values so stale pendings cannot re-fire during the next boot's
+    // init (measured: CP SD init after DFU resets).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(&irq_test_image(false));
+    let sys = crate::sys();
+    cpu.deliver_irqs = true;
+    mem.write32(0xE000E100, 0x3); // ISER0: IRQ0+1 enabled
+    mem.write32(0xE000E400, 0x000040C0); // priorities set
+    sys.p.nvic.borrow_mut().set_intr_pending(0);
+    sys.p.nvic.borrow_mut().set_intr_pending(1);
+    assert!(sys.p.nvic.borrow().irq_pending(0) && sys.p.nvic.borrow().is_enabled(1));
+    sys.p.nvic.borrow_mut().reset_state();
+    assert_eq!(sys.p.nvic.borrow().pending_bits(), 0, "pending cleared");
+    assert!(!sys.p.nvic.borrow().is_enabled(0), "enable cleared");
+    assert!(!sys.p.nvic.borrow().irq_pending(1), "IRQ1 pending cleared");
+    no_fault(&cpu, &mem);
+}
+
+#[test]
 fn sleeponexit_naps_on_thread_return() {
     let _g = lock_boot();
     let (mut cpu, mut mem) = boot(&irq_test_image(false));

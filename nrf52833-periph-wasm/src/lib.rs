@@ -1560,7 +1560,13 @@ impl WasmCpu {
     pub fn spis_exchange(&mut self, base: u32, mosi: &[u8]) -> Vec<u8> {
         crate::peripherals::twim_nrf::spis_exchange(sys(), &mut self.mem, base, mosi)
     }
-    pub fn reset_cpu(&mut self, sp: u32, pc: u32) { self.cpu.reset(sp, pc); }
+    pub fn reset_cpu(&mut self, sp: u32, pc: u32) {
+        // Silicon SYSRESET also resets the NVIC (pending/enable/priority);
+        // without this, stale pendings re-fire during the next boot's
+        // init (measured: CP SD init after DFU double-tap resets).
+        sys().p.nvic.borrow_mut().reset_state();
+        self.cpu.reset(sp, pc);
+    }
     pub fn set_deliver_irqs(&mut self, v: bool) { self.cpu.deliver_irqs = v; }
     pub fn sleeping(&self) -> bool { self.cpu.sleeping }
     pub fn wake(&mut self) { self.cpu.sleeping = false; }
