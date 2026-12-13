@@ -38,7 +38,7 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | USB device | ✅ model (CP on V2 uses KL27 for USB; nRF USBD not enabled by CP firmware) |
 | USB host mode | N/A (USBD is device-only) |
 | KL27 interface MCU | ✅ host protocol model (UIPM/FLASH; see KL27 section) |
-| QSPI flash (64 Mbit) | ✅ indirect DMA + custom instructions · ❌ XIP window |
+| QSPI flash (64 Mbit) | ✅ indirect DMA + custom instructions + XIP window |
 | I2S audio | ✅ DMA RX/TX (proof-tested) |
 
 <!-- chip-matrix:end -->
@@ -124,7 +124,7 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 
 - Indirect transfers via EasyDMA pumps (`take_read`/`take_write`/`take_erase` + completions): READ/WRITE with host-moved bytes, AND-program semantics (bits clear 1→0 only, like flash), ERASE.PTR/LEN 4KB/64KB fills `0xFF`. Registered flash image (`qspi_register_flash`, JS host owns its copy in bench pumps) backs native tests and documents the JS contract.
 - Custom instructions: short form executes on CINSTRCONF write (≤8 data bytes via CINSTRDAT0/1: JEDEC `0x9F` → `EF 40 17` W25Q64, RDSR `0x05/0x35`, READ `0x03`, Page Program `0x02`, Sector/Block/Chip Erase `0x20/0xD8/0xC7`, power opcodes accepted); long form (LFEN) stages through the READ/WRITE EasyDMA legs (SFDP-class reads). STATUS.READY reads 1; READY event + IRQ41 on completion. Field layout verified against the nRF52840/5340 PS + SVD + nrfx headers (2026-12-13, Lane D): OPCODE bits[7:0], LENGTH bits[11:8] = total bytes incl. opcode (JEDEC is programmed `opcode | 4<<8`), LFEN bit16/LFSTOP bit17, CINSTRCONF/DAT at PS offsets `0x634/0x638/0x63C` (legacy engine offsets `0x560/0x564/0x568` aliased). Note the nRF52833 itself has no QSPI peripheral in its PS/SVD — this model is the 52840-IP layout borrowed for the board's external flash; the indirect-transfer register cluster still uses the engine map (differs from 52840 SVD; host `MockQspi` programs it — coordinated migration is a follow-up).
-- ⏳ **Memory-mapped XIP window (`0x12000000`) is not implemented** — indirect path only. No proven firmware consumer in-tree (CircuitPython boot measured zero QSPI writes; see USB section), and XIP would need a `cpu/mem.rs` window (owner-locked dir).
+- ✅ **Memory-mapped XIP window (`0x12000000`) implemented** (`d87d76a`): data reads + instruction fetch from the registered flash image in the CPU memory layer (MPU/ACL/watch semantics preserved; beyond-image stays unmapped). No in-tree firmware consumer yet (CircuitPython boot measured zero QSPI writes; see USB section), regression `qspi_xip_window_reads_registered_flash`.
 
 ## PPI (programmable peripheral interconnect)
 
