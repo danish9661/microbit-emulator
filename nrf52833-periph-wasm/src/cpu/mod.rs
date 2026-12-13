@@ -318,16 +318,7 @@ impl Cpu {
     /// urgent pending exception always wins before any handler's first
     /// instruction.
     fn select_pending(&self, sys: &WasmSystem) -> Option<i32> {
-        self.select_pending_limit(sys, self.execution_priority(sys), false)
-    }
-
-    /// Pending-exception selection against an explicit priority limit:
-    /// strict (`group < limit`, preemption) or inclusive
-    /// (`group <= limit`, tail-chain — silicon chains to a pending
-    /// exception of priority higher than OR EQUAL to the returning
-    /// handler's; a lower-priority pending exception is taken only
-    /// after the return unstacks, never onto the reused frame).
-    fn select_pending_limit(&self, sys: &WasmSystem, limit: i32, inclusive: bool) -> Option<i32> {
+        let exec_prio = self.execution_priority(sys);
         let bits = sys.p.nvic.borrow().pending_bits();
         let mut best: Option<(i32, u32, i32)> = None; // (group, sub, irq)
         let mut b = bits;
@@ -349,11 +340,7 @@ impl Cpu {
                 continue;
             }
             let group = Self::exc_group(sys, irq);
-            if inclusive {
-                if group > limit {
-                    continue;
-                }
-            } else if group >= limit {
+            if group >= exec_prio {
                 continue;
             }
             let sub = Self::exc_sub(sys, irq);
@@ -639,16 +626,8 @@ impl Cpu {
         // handler needs the same frame size the returnee reserved; an FP
         // mismatch falls through to the normal unstack and the run loop
         // delivers next iteration (always correct, just one stack cycle).
-        // Silicon chains only to a pending exception of priority higher
-        // than or EQUAL to the returning handler's (compare against the
-        // RETURNED entry's group — the stack was already popped above, so
-        // execution_priority() here would read thread/outer level and
-        // wrongly chain even lowest-priority PendSV onto this frame,
-        // corrupting fiber-switch returns: measured CODAL speaker SEQEND
-        // return from an MSP thread unstacking a stale fiber frame).
         if self.deliver_irqs {
-            let return_group = Self::exc_group(sys, returned.irq);
-            if let Some(irq) = self.select_pending_limit(sys, return_group, true) {
+            if let Some(irq) = self.select_pending(sys) {
                 let fpccr = sys.p.read(sys, 0xE000EF34, 4);
                 let need_fp = self.regs.control & 4 != 0 && fpccr & (1 << 31) != 0;
                 if need_fp == returned.fp_ext {

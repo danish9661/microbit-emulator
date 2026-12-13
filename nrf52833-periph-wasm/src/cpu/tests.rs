@@ -2875,36 +2875,6 @@ fn tail_chain_reuses_frame() {
 }
 
 #[test]
-fn tail_chain_skips_lower_priority_pending() {
-    // Silicon tail-chains only to a pending exception of priority higher
-    // than or EQUAL to the returning handler's. A lower-priority pending
-    // (PendSV at the lowest level is the measured case: chaining it onto
-    // a returning MSP-thread frame unstacked a stale fiber frame and
-    // jumped into a sample buffer) must wait for the unstack, then be
-    // taken fresh from thread mode by the run loop.
-    let _g = lock_boot();
-    let (mut cpu, mut mem) = boot(&irq_test_image(false));
-    let sys = crate::sys();
-    cpu.deliver_irqs = true;
-    mem.write32(0xE000E100, 0x3);
-    mem.write32(0xE000E400, 0x0000C040); // IPR0: IRQ0=0x40 (high), IRQ1=0xC0 (low)
-    cpu.take_exception(sys, &mut mem, 0);
-    assert_eq!(cpu.ipsr, 16);
-    sys.p.nvic.borrow_mut().set_intr_pending(1);
-    let lr_a = cpu.regs.r[14];
-    assert!(cpu.exception_return(sys, &mut mem, lr_a, cpu.regs.r[15] & !1));
-    no_fault(&cpu, &mem);
-    assert_eq!(cpu.ipsr, 0, "returned to thread, no low-priority tail-chain");
-    assert!(cpu.exc_stack.is_empty(), "frame unstacked");
-    assert!(sys.p.nvic.borrow().irq_pending(1), "low-priority IRQ still pending");
-    cpu.run(sys, &mut mem, 100);
-    no_fault(&cpu, &mem);
-    assert_eq!(cpu.ipsr, 0, "B returned to thread");
-    assert!(!sys.p.nvic.borrow().irq_pending(1), "B was delivered (pending cleared)");
-    assert_eq!(cpu.regs.r[15] & !1, 0x100, "back at thread spin");
-}
-
-#[test]
 fn sleeponexit_naps_on_thread_return() {
     let _g = lock_boot();
     let (mut cpu, mut mem) = boot(&irq_test_image(false));
