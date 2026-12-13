@@ -65,8 +65,12 @@ impl TimerNrf {
     /// SHORTS (CLEAR restarts the count, STOP halts the timer).
     fn check_compare(&mut self, sys: &System) {
         let mask = self.mask();
+        // Snapshot the counter: a CLEAR short resetting it to 0 mid-loop
+        // must not make later CC==0 channels match in the same call
+        // (spurious pulses observed on TIMER2 in audit context).
+        let c = self.counter;
         for i in 0..6 {
-            if self.counter == (self.cc[i] & mask) {
+            if c == (self.cc[i] & mask) {
                 self.ev_compare[i] = true;
                 self.cmp_pulses[i] += 1;
                 if self.intenset & (1 << (16 + i)) != 0 {
@@ -226,6 +230,26 @@ mod tests {
         let p = compare_pulses_at(&sys, 0x40008140).expect("TIMER0 COMPARE0 endpoint");
         assert!(p >= 3, "one pulse per match, got {p}");
         assert_eq!(compare_pulses_at(&sys, 0x40007104), None, "SAADC END is not a timer endpoint");
+    }
+    #[test]
+    fn clear_short_no_spurious_cc0_pulses() {
+        // Regression (Lane E): COMPARE0_CLEAR resets the counter to 0
+        // mid-check; a CC1==0 channel must not pulse in the same call.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        sys.p.write(&sys, 0x40008510, 4, 0); // prescaler 0
+        sys.p.write(&sys, 0x40008508, 4, 3); // 32-bit
+        sys.p.write(&sys, 0x40008540, 4, 2); // CC0=2
+        sys.p.write(&sys, 0x40008544, 4, 0); // CC1=0
+        sys.p.write(&sys, 0x40008200, 4, 1 << 0); // SHORTS COMPARE0_CLEAR
+        sys.p.write(&sys, 0x40008000, 4, 1); // START
+        crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+        sys.tick();
+        let p0 = compare_pulses_at(&sys, 0x40008140).expect("CC0 endpoint");
+        let p1 = compare_pulses_at(&sys, 0x40008144).expect("CC1 endpoint");
+        assert!(p0 >= 1, "CC0 pulsed, got {p0}");
+        assert_eq!(p1, 0, "CC1==0 must not pulse spuriously after CLEAR reset");
+        assert_eq!(sys.p.read(&sys, 0x40008144, 4), 0, "COMPARE1 latch stays clear");
     }
     #[test]
     fn capture_snapshots_counter() {
