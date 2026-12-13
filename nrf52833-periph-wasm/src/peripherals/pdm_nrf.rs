@@ -112,23 +112,14 @@ impl Peripheral for PdmNrf {
 
 /// Take a staged SAMPLE transfer (ptr, maxcnt); None when idle.
 pub fn take_sample(sys: &System) -> Option<(u32, u32)> {
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4001_D000 {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            if let Some(p) = b.as_any_mut().downcast_mut::<PdmNrf>() {
-                if p.sample_pending {
-                    p.sample_pending = false;
-                    return Some((p.sample_ptr, p.sample_maxcnt));
-                }
-                return None;
-            }
-            return None;
-        }
+    let i = sys.p.slot_idx(0x4001_D000)?;
+    // try_borrow_mut (P108 family): take/complete paths re-enter
+    // via read/write/tick while borrowed; drop instead of panic.
+    let mut b = sys.p.peripherals[i].peripheral.try_borrow_mut().ok()?;
+    let p = b.as_any_mut().downcast_mut::<PdmNrf>()?;
+    if p.sample_pending {
+        p.sample_pending = false;
+        return Some((p.sample_ptr, p.sample_maxcnt));
     }
     None
 }
@@ -136,21 +127,18 @@ pub fn take_sample(sys: &System) -> Option<(u32, u32)> {
 /// Complete SAMPLE: driver wrote samples to RAM at PTR.
 /// END (bit 2) IRQ pended per INTEN (SVD ground truth).
 pub fn complete_sample(sys: &System) {
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4001_D000 {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if let Some(p) = b.as_any_mut().downcast_mut::<PdmNrf>() {
-                p.ev_end = true;
-                if p.intenset & (1 << 2) != 0 {
-                    sys.p.nvic.borrow_mut().set_intr_pending(29);
-                }
+    if let Some(i) = sys.p.slot_idx(0x4001_D000) {
+        // try_borrow_mut (P108 family): take/complete paths re-enter
+        // via read/write/tick while borrowed; drop instead of panic.
+        let mut b = match sys.p.peripherals[i].peripheral.try_borrow_mut() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        if let Some(p) = b.as_any_mut().downcast_mut::<PdmNrf>() {
+            p.ev_end = true;
+            if p.intenset & (1 << 2) != 0 {
+                sys.p.nvic.borrow_mut().set_intr_pending(29);
             }
-            return;
         }
     }
 }

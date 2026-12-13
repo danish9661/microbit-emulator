@@ -509,6 +509,18 @@ impl Peripherals {
         index.filter(|&i| addr <= self.peripherals[i].end)
     }
 
+    /// Slot index by exact base address (binary search; slots are
+    /// start-sorted by finish_registration). Host take_*/complete_*
+    /// helpers run per pump — avoid linear scans from slot 0 there.
+    pub fn slot_idx(&self, start: u32) -> Option<usize> {
+        let i = self.peripherals.partition_point(|s| s.start < start);
+        if i < self.peripherals.len() && self.peripherals[i].start == start {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
     fn get_peripheral<T>(slots: &[PeripheralSlot<T>], addr: u32) -> Option<&PeripheralSlot<T>> {
         let index = slots.binary_search_by_key(&addr, |p| p.start)
             .map_or_else(|e| e.checked_sub(1), |v| Some(v));

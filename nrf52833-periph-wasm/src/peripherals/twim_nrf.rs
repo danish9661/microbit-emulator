@@ -547,21 +547,11 @@ impl Twim {
 
 /// Driver-side EASYDMA for one SERIAL slot (base address).
 fn with_twim<R>(sys: &System, base: u32, f: impl FnOnce(&mut Twim) -> R) -> Option<R> {
-    for slot in &sys.p.peripherals {
-        if slot.start == base {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            if let Some(t) = b.as_any_mut().downcast_mut::<Twim>() {
-                return Some(f(t));
-            }
-            return None;
-        }
-    }
-    None
+    let i = sys.p.slot_idx(base)?;
+    // try_borrow_mut (P108 family): take/complete paths re-enter
+    // via read/write/tick while borrowed; drop instead of panic.
+    let mut b = sys.p.peripherals[i].peripheral.try_borrow_mut().ok()?;
+    b.as_any_mut().downcast_mut::<Twim>().map(f)
 }
 
 fn base_of(name: &str) -> Option<u32> {

@@ -466,23 +466,13 @@ pub fn with_uarte<R>(sys: &System, f: impl FnOnce(&mut Uarte) -> R) -> Option<R>
 /// Same for an explicit instance base (UARTE1 lives at 0x40028000 and
 /// stages transfers exactly like UARTE0).
 pub fn with_uarte_at<R>(sys: &System, base: u32, f: impl FnOnce(&mut Uarte) -> R) -> Option<R> {
-    for slot in &sys.p.peripherals {
-        if slot.start == base {
-            // try_borrow_mut (P108 SYS-swap family): Peripherals::read/
-            // write/tick already hold this slot while driving UARTE
-            // (e.g. a model write re-enters via take/complete paths).
-            // A failed borrow drops the op, never panics.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            if let Some(u) = b.as_any_mut().downcast_mut::<Uarte>() {
-                return Some(f(u));
-            }
-            return None;
-        }
-    }
-    None
+    let i = sys.p.slot_idx(base)?;
+    // try_borrow_mut (P108 SYS-swap family): Peripherals::read/
+    // write/tick already hold this slot while driving UARTE
+    // (e.g. a model write re-enters via take/complete paths).
+    // A failed borrow drops the op, never panics.
+    let mut b = sys.p.peripherals[i].peripheral.try_borrow_mut().ok()?;
+    b.as_any_mut().downcast_mut::<Uarte>().map(f)
 }
 
 /// Take a staged RX DMA transfer (PTR, MAXCNT); None when idle.
