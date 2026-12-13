@@ -1558,6 +1558,30 @@ export function gpio_set_input(port, pin, value) {
 }
 
 /**
+ * Direct RC time-constant override (core ticks) for one pin —
+ * calibration/debug surface behind set_light_level/gpio_set_touch.
+ * @param {number} port
+ * @param {number} pin
+ * @param {number} tau_ticks
+ */
+export function gpio_set_rc_tau(port, pin, tau_ticks) {
+    wasm.gpio_set_rc_tau(port, pin, tau_ticks);
+}
+
+/**
+ * Capacitive-touch stimulus for one pin (touch logo = P1.04):
+ * touched=true slows the RC fall (finger capacitance), false
+ * restores the fast untouched decay. Default (never called) is
+ * RC-inactive legacy digital behavior.
+ * @param {number} port
+ * @param {number} pin
+ * @param {boolean} touched
+ */
+export function gpio_set_touch(port, pin, touched) {
+    wasm.gpio_set_touch(port, pin, touched);
+}
+
+/**
  * @returns {boolean}
  */
 export function has_pending_interrupt() {
@@ -2361,6 +2385,18 @@ export function sd_evt_queue_len() {
  */
 export function set_intr_pending(irq) {
     wasm.set_intr_pending(irq);
+}
+
+/**
+ * Host light level 0..255 for the LED-matrix discharge-timing light
+ * sensor (`display.read_light_level`): brighter light discharges the
+ * floated matrix pins faster after the guest charges them. Level 0
+ * (the default before any call) is darkness — pins effectively
+ * never fall within the guest timeout, reading level 0.
+ * @param {number} level
+ */
+export function set_light_level(level) {
+    wasm.set_light_level(level);
 }
 
 /**

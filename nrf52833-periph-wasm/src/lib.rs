@@ -258,6 +258,47 @@ pub fn gpio_read_input(port: u32, pin: u32) -> bool {
     sys().p.gpio.borrow().read_input_pin(port as u8, pin as u8)
 }
 
+/// Host light level 0..255 for the LED-matrix discharge-timing light
+/// sensor (`display.read_light_level`): brighter light discharges the
+/// floated matrix pins faster after the guest charges them. Level 0
+/// (the default before any call) is darkness — pins effectively
+/// never fall within the guest timeout, reading level 0.
+#[wasm_bindgen]
+pub fn set_light_level(level: u32) {
+    let tau = crate::peripherals::gpio_nrf::tau_for_light_level(level);
+    let mut g = sys().p.gpio.borrow_mut();
+    const ROWS: [(usize, usize); 5] = [(0, 21), (0, 22), (0, 15), (0, 24), (0, 19)];
+    const COLS: [(usize, usize); 5] = [(0, 28), (0, 11), (0, 31), (1, 5), (0, 30)];
+    for &(p, q) in ROWS.iter().chain(COLS.iter()) {
+        g.rc_tau[p][q] = tau;
+    }
+}
+
+/// Direct RC time-constant override (core ticks) for one pin —
+/// calibration/debug surface behind set_light_level/gpio_set_touch.
+#[wasm_bindgen]
+pub fn gpio_set_rc_tau(port: u32, pin: u32, tau_ticks: u32) {
+    if (port as usize) < 2 && pin < 32 {
+        sys().p.gpio.borrow_mut().rc_tau[port as usize][pin as usize] = tau_ticks as u64;
+    }
+}
+
+/// Capacitive-touch stimulus for one pin (touch logo = P1.04):
+/// touched=true slows the RC fall (finger capacitance), false
+/// restores the fast untouched decay. Default (never called) is
+/// RC-inactive legacy digital behavior.
+#[wasm_bindgen]
+pub fn gpio_set_touch(port: u32, pin: u32, touched: bool) {
+    if (port as usize) < 2 && pin < 32 {
+        sys().p.gpio.borrow_mut().rc_tau[port as usize][pin as usize] =
+            if touched {
+                crate::peripherals::gpio_nrf::TOUCH_TAU_SLOW
+            } else {
+                crate::peripherals::gpio_nrf::TOUCH_TAU_FAST
+            };
+    }
+}
+
 /// Inject a received byte into the UARTE peripheral at the given base address.
 #[wasm_bindgen]
 pub fn uart_rx_byte(addr: u32, byte: u8) -> bool {

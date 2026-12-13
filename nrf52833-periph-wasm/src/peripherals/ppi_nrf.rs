@@ -107,6 +107,102 @@ impl Ppi {
     pub fn new(name: &str) -> Option<Box<dyn Peripheral>> {
         if name == "PPI" { Some(Box::new(Self::default())) } else { None }
     }
+    /// Fire one channel's TEP (+FORK) task writes.
+    fn fire_channel(&mut self, sys: &System, ch: usize) {
+        let tep = self.tep[ch];
+        if self.tep_slot[ch] != u16::MAX {
+            fast_write(sys, self.tep_slot[ch], tep, 1);
+        } else {
+            sys.p.write(sys, tep, 4, 1);
+        }
+        let fork = self.fork[ch];
+        if fork != 0 && !in_ppi(fork) {
+            if self.fork_slot[ch] != u16::MAX {
+                fast_write(sys, self.fork_slot[ch], fork, 1);
+            } else {
+                sys.p.write(sys, fork, 4, 1);
+            }
+        }
+    }
+}
+
+/// Synchronous PPI dispatch for an event-register edge observed by
+/// the source peripheral (GPIOTE IN edges): silicon PPI reacts at
+/// the event instant, before any guest IRQ handler can clear the
+/// event latch (tick-coalesced reads lose that race — measured:
+/// touch/light TIMER captures never land because the guest handler
+/// clears EVENTS_IN during the step before the next PPI tick).
+/// try_borrow discipline: if the PPI slot is currently borrowed
+/// (its own tick is running), the tick's edge read observes the
+/// latch this same tick and fires instead — no loss either way.
+pub fn dispatch_eep(sys: &System, eep: u32) {
+    let Some(idx) = sys.p.slot_index_for(0x4001_F000) else { return };
+    let mut b = match sys.p.peripherals[idx].peripheral.try_borrow_mut() {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let Some(p) = b.as_any_mut().downcast_mut::<Ppi>() else { return };
+    for ch in 0..20 {
+        if p.chen & (1 << ch) == 0 || p.eep[ch] != eep {
+            continue;
+        }
+        let tep = p.tep[ch];
+        if tep == 0 || in_ppi(eep) || in_ppi(tep) {
+            continue;
+        }
+        p.fire_channel(sys, ch);
+        p.last[ch] = true; // edge consumed; tick path must not refire on the latched level
+        p.correct_capture_timestamp(sys, eep, tep);
+    }
+}
+
+impl Ppi {
+    /// Correct a TIMER-capture timestamp for host poll quantization:
+    /// silicon PPI captures the timer at the exact threshold
+    /// crossing; our dispatch happens at the next GPIOTE poll (up to
+    /// one host slice late). For RC-floated sense pins the crossing
+    /// insn is known exactly from the decay anchor
+    /// (anchor_at + tau*ln2), so shift the captured CC back by the
+    /// poll delay. No-op for non-RC pins / non-capture TEPs.
+    fn correct_capture_timestamp(&mut self, sys: &System, eep: u32, tep: u32) {
+        let off = tep & 0xFFF;
+        let base = tep & !0xFFF;
+        if !(0x40..=0x54).contains(&off) || (off - 0x40) % 4 != 0 {
+            return;
+        }
+        if !(0x40006100..=0x4000611C).contains(&eep) {
+            return;
+        }
+        let cap_ch = (off - 0x40) / 4;
+        let gch = (eep - 0x40006100) / 4;
+        let cfg = sys.p.read(sys, 0x40006510 + 4 * gch, 4);
+        let psel = (cfg >> 8) & 0x3F;
+        let (port, pin) = ((psel >> 5) as usize, (psel & 0x1F) as usize);
+        if port >= 2 || pin >= 32 {
+            return;
+        }
+        let (tau, anchor_at) = {
+            let g = sys.p.gpio.borrow();
+            (g.rc_tau[port][pin], g.rc_anchor_at[port][pin])
+        };
+        if tau == 0 {
+            return;
+        }
+        let now = crate::system::instruction_count();
+        let cross = anchor_at.wrapping_add((tau * 693) / 1000);
+        if cross >= now {
+            return;
+        }
+        let presc = sys.p.read(sys, base + 0x510, 4);
+        let shift = presc.min(9) + 2;
+        let delay_ticks = ((now - cross) >> shift) as u32;
+        if delay_ticks == 0 {
+            return;
+        }
+        let cc_addr = base + 0x540 + 4 * cap_ch;
+        let cur = sys.p.read(sys, cc_addr, 4);
+        sys.p.write(sys, cc_addr, 4, cur.saturating_sub(delay_ticks));
+    }
 }
 
 /// Inside the PPI window? EEP/TEP pointing here are skipped (tick already
@@ -216,19 +312,7 @@ impl Peripheral for Ppi {
                 }
             }
             if fire {
-                if self.tep_slot[ch] != u16::MAX {
-                    fast_write(sys, self.tep_slot[ch], tep, 1);
-                } else {
-                    sys.p.write(sys, tep, 4, 1);
-                }
-                let fork = self.fork[ch];
-                if fork != 0 && !in_ppi(fork) {
-                    if self.fork_slot[ch] != u16::MAX {
-                        fast_write(sys, self.fork_slot[ch], fork, 1);
-                    } else {
-                        sys.p.write(sys, fork, 4, 1);
-                    }
-                }
+                self.fire_channel(sys, ch);
             }
             self.last[ch] = lvl;
         }

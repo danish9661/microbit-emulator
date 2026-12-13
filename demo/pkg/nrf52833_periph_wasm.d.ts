@@ -474,6 +474,20 @@ export function gpio_read_output(port: number, pin: number): boolean;
  */
 export function gpio_set_input(port: number, pin: number, value: boolean): void;
 
+/**
+ * Direct RC time-constant override (core ticks) for one pin —
+ * calibration/debug surface behind set_light_level/gpio_set_touch.
+ */
+export function gpio_set_rc_tau(port: number, pin: number, tau_ticks: number): void;
+
+/**
+ * Capacitive-touch stimulus for one pin (touch logo = P1.04):
+ * touched=true slows the RC fall (finger capacitance), false
+ * restores the fast untouched decay. Default (never called) is
+ * RC-inactive legacy digital behavior.
+ */
+export function gpio_set_touch(port: number, pin: number, touched: boolean): void;
+
 export function has_pending_interrupt(): boolean;
 
 export function i2c_push_rx(peripheral: string, bytes: Uint8Array): void;
@@ -752,6 +766,15 @@ export function sd_evt_queue_len(): number;
 
 export function set_intr_pending(irq: number): void;
 
+/**
+ * Host light level 0..255 for the LED-matrix discharge-timing light
+ * sensor (`display.read_light_level`): brighter light discharges the
+ * floated matrix pins faster after the guest charges them. Level 0
+ * (the default before any call) is darkness — pins effectively
+ * never fall within the guest timeout, reading level 0.
+ */
+export function set_light_level(level: number): void;
+
 export function spi_push_miso(peripheral: string, bytes: Uint8Array): void;
 
 export function spi_take_events(peripheral: string): Uint32Array;
@@ -950,6 +973,8 @@ export interface InitOutput {
     readonly gpio_read_input: (a: number, b: number) => number;
     readonly gpio_read_output: (a: number, b: number) => number;
     readonly gpio_set_input: (a: number, b: number, c: number) => void;
+    readonly gpio_set_rc_tau: (a: number, b: number, c: number) => void;
+    readonly gpio_set_touch: (a: number, b: number, c: number) => void;
     readonly has_pending_interrupt: () => number;
     readonly i2c_push_rx: (a: number, b: number, c: number, d: number) => void;
     readonly i2c_register_slave: (a: number, b: number, c: number) => void;
@@ -1024,6 +1049,7 @@ export interface InitOutput {
     readonly saadc_take_result: (a: number) => void;
     readonly sd_evt_queue_len: () => number;
     readonly set_intr_pending: (a: number) => void;
+    readonly set_light_level: (a: number) => void;
     readonly spi_push_miso: (a: number, b: number, c: number, d: number) => void;
     readonly spi_take_events: (a: number, b: number, c: number) => void;
     readonly spi_tap: (a: number, b: number, c: number, d: number, e: number, f: number) => void;

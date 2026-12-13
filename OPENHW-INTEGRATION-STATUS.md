@@ -47,11 +47,14 @@ by `0ca904b`) and `wt-microbit-eng-c` (`test/microbit-cpboot`, tip
 
 - **Frontend md** (`068a345a`, pushed by main): contains FE mirror of pkg
   `fc7e2f79…` (pace fixes) via `22b2f9a2`, ff-merged by main. Engine pkg
-  **`51ec4eae…`** (2026-12-13: Lane G merge — PPI fixed channels 20–31
+  **`667816d8…`** (2026-12-13: Lane G merge — PPI fixed channels 20–31
   (CP/S113 on-air `_bleio` measured), tick_n slicing, CPU nested-return
   fix; hot-loop micro-opts; bounded stuck-latch PPI pulse (MP audit
-  35/35 incl. pin1); cargo 316/316) supersedes `95f02eb0…` — mirror to
-  `wt-microbit` next (wasm ×2 + unit pin), **not yet merged to md**; md merge is main's step.
+  35/35 incl. pin1); GPIO RC-decay stimulus + GPIOTE-edge synchronous
+  PPI dispatch (touch logo discriminates; light capture verified,
+  guest level calibration outstanding); cargo 320/320) supersedes
+  `51ec4eae…` — mirror to `wt-microbit` next (wasm ×2 + glue ×2 + unit
+  pin), **not yet merged to md**; md merge is main's step.
 - **Engine branch** pushed to origin `test/microbit-engine` @`0e9b837`.
   **Master merge deferred**: the owner main clone
   (`~/Documents/microbit-v2`, branch `master`) carries uncommitted owner WIP

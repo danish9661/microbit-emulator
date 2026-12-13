@@ -73,36 +73,46 @@ impl Gpiote {
     /// Sample GPIO inputs, raise IN/PORT events on matching edges.
     /// Called from tick() and after every read/write.
     fn poll(&mut self, sys: &System) {
-        let gpio = sys.p.gpio.borrow();
-        for ch in 0..8 {
-            let cfg = self.config[ch];
-            let Some((port, pin)) = Self::cfg_pin(cfg) else { continue; };
-            if cfg & 3 != 1 { continue; } // event mode only
-            let lvl = if port < 2 && pin < 32 {
-                // Same mix the IN register reports: output latch for
-                // outputs (firmware-driven toggles edge-detect here, not
-                // just external input edges), input line for inputs.
-                if ((gpio.dir[port as usize] >> pin) & 1) == 1 {
-                    ((gpio.out[port as usize] >> pin) & 1) == 1
-                } else {
-                    ((gpio.input_state[port as usize] >> pin) & 1) == 1
+        let mut edges = [false; 8];
+        {
+            let gpio = sys.p.gpio.borrow();
+            for ch in 0..8 {
+                let cfg = self.config[ch];
+                let Some((port, pin)) = Self::cfg_pin(cfg) else { continue; };
+                if cfg & 3 != 1 { continue; } // event mode only
+                let lvl = if port < 2 && pin < 32 {
+                    // Same mix the IN register reports, RC-decay aware:
+                    // output latch for outputs (firmware-driven toggles
+                    // edge-detect here), decaying level for floated RC
+                    // pins (light/touch guests time GPIOTE IN edges on
+                    // the discharge), host input line otherwise.
+                    gpio.effective_level(port as usize, pin as usize, crate::system::instruction_count())
+                } else { false };
+                let pol = Self::polarity(cfg);
+                let edge = match pol {
+                    1 => !self.last_in[ch] && lvl,
+                    2 => self.last_in[ch] && !lvl,
+                    3 => self.last_in[ch] != lvl,
+                    _ => false,
+                };
+                self.last_in[ch] = lvl;
+                if edge {
+                    self.ev_in[ch] = true;
+                    self.ev_port = true;
+                    edges[ch] = true;
                 }
-            } else { false };
-            let pol = Self::polarity(cfg);
-            let edge = match pol {
-                1 => !self.last_in[ch] && lvl,
-                2 => self.last_in[ch] && !lvl,
-                3 => self.last_in[ch] != lvl,
-                _ => false,
-            };
-            self.last_in[ch] = lvl;
-            if edge {
-                self.ev_in[ch] = true;
-                self.ev_port = true;
+            }
+        }
+        // GPIO borrow dropped: dispatch PPI synchronously at the edge
+        // (silicon reacts before any guest handler can clear
+        // EVENTS_IN; see ppi_nrf::dispatch_eep).
+        for ch in 0..8 {
+            if edges[ch] {
                 self.fire(sys, 1 << ch);
                 if self.intenset & (1 << 31) != 0 {
                     sys.p.nvic.borrow_mut().set_intr_pending(6);
                 }
+                crate::peripherals::ppi_nrf::dispatch_eep(sys, 0x40006000 + 0x100 + 4 * ch as u32);
             }
         }
     }
@@ -127,6 +137,14 @@ impl Gpiote {
                 Some(true) => gpio.out[port as usize] |= mask,
                 Some(false) => gpio.out[port as usize] &= !mask,
                 None => gpio.out[port as usize] ^= mask, // toggle (OUT task)
+            }
+            // Task-driven charge re-anchors RC decay like a GPIO OUT
+            // write (CODAL charges matrix columns via GPIOTE tasks;
+            // those pins keep GPIO DIR=input by design, so no DIR
+            // gate here — the task IS the pad driver in task mode).
+            if gpio.rc_tau[port as usize][pin as usize] > 0 {
+                let lvl = ((gpio.out[port as usize] >> pin) & 1) == 1;
+                gpio.rc_drive(port as usize, pin as usize, lvl, crate::system::instruction_count());
             }
         }
     }
@@ -155,7 +173,33 @@ impl Peripheral for Gpiote {
             0x300 => self.intenset = value & 0x8000_00FF, // INTEN absolute
             0x304 => self.intenset |= value & 0x8000_00FF, // IN[0-7] + PORT
             0x308 => self.intenset &= !value,
-            0x510..=0x52C => self.config[((offset - 0x510) >> 2) as usize] = value,
+            0x510..=0x52C => {
+                let ch = ((offset - 0x510) >> 2) as usize;
+                let old_cfg = self.config[ch];
+                self.config[ch] = value;
+                // RC float semantics: binding a channel in event mode
+                // floats its pin for decay sensing (CODAL light-sense
+                // row); leaving event mode unfloats it. The discharge
+                // anchors at the pad level current at float time.
+                let now = crate::system::instruction_count();
+                let mut gpio = sys.p.gpio.borrow_mut();
+                if let Some((p, q)) = Self::cfg_pin(old_cfg) {
+                    if old_cfg & 3 == 1 {
+                        gpio.rc_unfloat(p as usize, q as usize);
+                    }
+                }
+                if let Some((p, q)) = Self::cfg_pin(value) {
+                    if value & 3 == 1 {
+                        gpio.rc_float(p as usize, q as usize, now, true);
+                        // Silicon edge detectors sample the pin at
+                        // channel enable: no edge from the level the
+                        // pin reached while the channel was disabled
+                        // (spurious LoToHi/HiToLo otherwise — measured:
+                        // touch PORT read back 1 instantly every read).
+                        self.last_in[ch] = gpio.effective_level(p as usize, q as usize, now);
+                    }
+                }
+            }
             _ => {}
         }
         self.poll(sys);
