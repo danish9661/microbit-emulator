@@ -62,13 +62,21 @@ impl TimerNrf {
     fn mask(&self) -> u32 {
         match self.bitmode & 3 { 0 => 0xFFFF, 1 => 0xFF, 2 => 0xFF_FFFF, _ => 0xFFFF_FFFF }
     }
+    /// Masked CC snapshot for one advance() call (Lane H: hoisted out
+    /// of the per-segment loop; cc/bitmode cannot change mid-advance).
+    fn masked_ccs(&self) -> [u32; 6] {
+        let mask = self.mask();
+        std::array::from_fn(|i| self.cc[i] & mask)
+    }
     /// Compare-match handling shared by the time pump and TASKS_COUNT:
     /// latch the event, pend the IRQ when INTENabled, then consume the
     /// SHORTS (CLEAR restarts the count, STOP halts the timer).
     fn check_compare(&mut self, sys: &System) {
-        let mask = self.mask();
+        self.check_compare_m(sys, &self.masked_ccs());
+    }
+    fn check_compare_m(&mut self, sys: &System, mccs: &[u32; 6]) {
         for i in 0..6 {
-            if self.counter == (self.cc[i] & mask) {
+            if self.counter == mccs[i] {
                 self.ev_compare[i] = true;
                 self.cmp_pulses[i] += 1;
                 if self.intenset & (1 << (16 + i)) != 0 {
@@ -97,16 +105,21 @@ impl TimerNrf {
         if remaining == 0 { return; }
         let mask = self.mask() as u64;
         let m = mask + 1; // counts per wrap (2^32 fits u64)
+        let mccs = self.masked_ccs();
         // Segment advance (pace gate): the old per-tick loop capped at
         // 1M steps/call and dropped the excess on coarse host ticks.
         // Jump to the next COMPARE match segment-by-segment; identical
         // event/SHORTS semantics via check_compare at each match.
+        // Distance math (Lane H): (c - counter) mod m for power-of-two
+        // m is `(c.wrapping_sub(counter)) & mask` — no u64 modulo per
+        // CC per segment (periodic CLEAR-short timers segment every
+        // match, e.g. ~54x per 20k host slice at CC0=91).
         while remaining > 0 {
             let counter = self.counter as u64;
             let mut dmin = m;
             for i in 0..6 {
-                let c = (self.cc[i] as u64) & mask;
-                let mut d = (c + m - counter) % m;
+                let c = mccs[i] as u64;
+                let mut d = c.wrapping_sub(counter) & mask;
                 if d == 0 { d = m; } // counter increments before compare
                 if d < dmin { dmin = d; }
             }
@@ -116,7 +129,7 @@ impl TimerNrf {
             }
             self.counter = ((counter + dmin) & mask) as u32;
             remaining -= dmin;
-            self.check_compare(sys);
+            self.check_compare_m(sys, &mccs);
             if !self.running { break; } // STOP shortcut halted mid-pump
         }
     }
@@ -187,7 +200,19 @@ impl Peripheral for TimerNrf {
             _ => {}
         }
     }
-    fn tick(&mut self, sys: &System) { self.advance(sys); }
+    fn tick(&mut self, sys: &System) {
+        // Fast path (Lane H): stopped or counter-mode timers cannot
+        // advance with time. Skipping advance() here (no clock load,
+        // no last_tick store) is safe: every read/write still enters
+        // through advance() (which stamps last_tick before any mode
+        // change takes effect), and TASKS_START re-stamps
+        // last_tick/frac. Counter-mode elapsed is discarded by the
+        // mode-switch write's entry advance(), exactly as before.
+        if !self.running || self.mode == 1 {
+            return;
+        }
+        self.advance(sys);
+    }
 }
 
 #[cfg(test)]
