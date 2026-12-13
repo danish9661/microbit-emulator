@@ -127,8 +127,8 @@ Every firmware start mimics silicon boot: MBR → SoftDevice (when present in th
 
 ## PPI (programmable peripheral interconnect)
 
-- 20 channels @ `0x4001F000` (IRQ32): CHEN/CHENSET/CHENCLR, CH[n].EEP/TEP, FORK[n].TEP (second task endpoint), CHG groups (TASKS_CHG EN/DIS). Dispatch runs every `tick()`: TIMER COMPARE endpoints fire **per match pulse** (timer pulse counters — silicon PPI sees the event signal, independent of the EVENTS latch), all other endpoints edge-detect the event register (once per set; firmware clears as usual). Endpoints inside the PPI window itself are skipped (re-entrancy guard).
-- Proved by cargo PPI tests (TIMER→GPIOTE, FORK second-task, pulse dispatch with latched event + no retro-fire after re-enable) and live CODAL SAADC scan (TIMER2→SAMPLE at programmed rate, SAADC.END→START chaining).
+- 20 channels @ `0x4001F000` (IRQ32): CHEN/CHENSET/CHENCLR, CH[n].EEP/TEP, FORK[n].TEP (second task endpoint), CHG groups (TASKS_CHG EN/DIS). Dispatch runs every `tick()` edge-triggered on the event register (once per set; firmware clears as usual). Per-match pulse dispatch for TIMER COMPARE channels was implemented and **reverted**: every form measured (tick-coalesced, SAADC-gated, synchronous-queue) wedges CODAL display boot (MakeCode matrix all-dark vs 7/9 baseline, bisected 2026-12-13); timer pulse counters remain for diagnostics/tests. Consequence: PPI-only scan timers that never clear their event latch (CODAL TIMER2→SAADC SAMPLE) fire once per latch set in this engine (see Edge connector pin-switch note). Endpoints inside the PPI window itself are skipped (re-entrancy guard).
+- Proved by cargo PPI tests (TIMER→GPIOTE, FORK second-task, register-edge latch semantics) and live CODAL SAADC scan first-batch + END→START chaining (continuous scan is the pulse-dispatch limitation above).
 
 ## Radio
 

@@ -86,8 +86,9 @@ by `0ca904b`) and `wt-microbit-eng-c` (`test/microbit-cpboot`, tip
   wedge at `audio.play(wait=False)` (reproduced identically on baseline pkg
   `ab35398c…`; heap free-list walk `0x50310`, pc in synth memset `0x57039`).
 - **Pin-switch FIXED long-run (clean context)**: SAADC BUSY-after-TACQ window
-  (`9208e8a`) + PPI TIMER per-match pulse dispatch (`0ca904b`/`2a8948f`;
-  register-edge fired once, scan halted, AN1=0 → now AN1 128). Audit-minus-
+  (`9208e8a`); PPI per-match pulse dispatch was implemented (`0ca904b`) then
+  reverted — it wedges CODAL display boot (matrix all-dark, bisected).
+  Audit-minus-
   audio 33/34 on the final pkg; full-audit pin1 is blocked guest-side by
   `music.play` never finishing (item 1 family; SAADC chain itself verified
   working in audit context, Lane E).
