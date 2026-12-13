@@ -1603,7 +1603,45 @@ pub fn handle_svc(
     // so the flag is the operative signal there). Chain-mode MP/MC
     // would take the real-SD path instead — noted for the main lane
     // (bench recipes are direct-app per FEATURES.md).
+    // S113 sd_ble_gap_scan_stop: blocks in the same in-flash
+    // scheduler wait as adv_start when a scan was requested.
+    // Answer SUCCESS here in CP mode so stop_scan() completes;
+    // no scan ran (scheduler grant never lands — measured rtx=0).
+    if svc == SVC_GAP_SCAN_STOP && crate::sd_evt::is_enabled() {
+        return Some(NRF_SUCCESS);
+    }
+    if svc == SVC_GAP_CONNECT && crate::sd_evt::is_enabled() {
+        // S113 gap_connect blocks in the same scheduler wait as
+        // adv_start (measured: thread parked in the SD wait loop,
+        // no CONNECTED/TIMEOUT event ever arrives because the
+        // in-flash scheduler grant never lands in this engine).
+        // Fail fast INVALID_STATE so CP raises BluetoothError
+        // instead of hanging the VM inside the SVC.
+        return Some(NRF_ERROR_INVALID_STATE);
+    }
+    if svc == SVC_GAP_ADV_START && crate::sd_evt::is_enabled() {
+        // CP/S113 adv_start blocks inside the in-flash SD's
+        // timeslot-scheduler wait (measured: RADIO programmed by
+        // the preceding adv_set_configure fall-through, STATE
+        // stays Disabled, thread parked in the SD wait loop —
+        // its TIMER0/RTC0 tick never grants in this engine).
+        // Answer SUCCESS here to unblock the caller; no packet is
+        // transmitted until the grant lands (rtx stays 0, measured).
+        return Some(NRF_SUCCESS);
+    }
     if crate::sd_evt::is_enabled() || sys.p.read(sys, 0xE000_ED08, 4) != 0 {
+        // Handler-mode sd_ble_evt_get (CP's SWI2 SOC dispatch calls
+        // it nested inside the IRQ handler): answer NOT_FOUND here
+        // instead of faulting into the in-flash SD. A nested SVC
+        // exception return in this engine unstacks from the stale
+        // MSP bank copy (cpu/mod.rs exception_return uses regs.msp,
+        // not live r13, after handler pushes), corrupting the outer
+        // handler frame (measured CP: SWI2 handler pop pc=0 ->
+        // HardFault -> safe-mode reset loop). Thread-mode calls
+        // still fall through to the real S113 queue above.
+        if svc == SVC_BLE_EVT_GET && crate::system::current_ipsr() != 0 {
+            return Some(NRF_ERROR_NOT_FOUND);
+        }
         return None;
     }
     if !(0x60..=0xBF).contains(&svc) {
@@ -5460,6 +5498,51 @@ mod tests {
             Some(NRF_SUCCESS),
             "flag+VTOR cleared: model answers again"
         );
+    }
+
+    #[test]
+    fn handler_mode_ble_evt_get_answers_not_found_in_cp_mode() {
+        // CP's SWI2 SOC handler calls sd_ble_evt_get nested (IPSR
+        // nonzero). In CP mode that must answer NOT_FOUND host-side
+        // instead of faulting into the in-flash SD: the nested SVC
+        // exception return unstacks from the stale MSP bank and
+        // corrupts the outer handler frame (measured: pop pc=0 ->
+        // HardFault safe-mode loop at CP's first flash completion).
+        // Thread-mode calls still fall through to the real S113.
+        let _g = lock_boot();
+        let sys = test_dummy_system();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        reset_for_test();
+        crate::sd_evt::note_sd_enable();
+        crate::system::set_current_ipsr(38); // SWI2 handler context
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_EVT_GET, &regs(0x20001000, 0x20002000, 0, 0)),
+            Some(NRF_ERROR_NOT_FOUND),
+            "handler-mode evt_get in CP mode: NOT_FOUND, no nested SVC"
+        );
+        crate::system::set_current_ipsr(0);
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_BLE_EVT_GET, &regs(0x20001000, 0x20002000, 0, 0)),
+            None,
+            "thread-mode evt_get still falls through to in-flash SD"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_GAP_ADV_START, &regs(0, 0x2000, 0, 0)),
+            Some(NRF_SUCCESS),
+            "CP-mode adv_start answered host-side (S113 timeslot wait never grants)"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_GAP_SCAN_STOP, &regs(0, 0, 0, 0)),
+            Some(NRF_SUCCESS),
+            "CP-mode scan_stop answered host-side (S113 scheduler wait)"
+        );
+        assert_eq!(
+            handle_svc(&sys, &mut mem, SVC_GAP_CONNECT, &regs(0x20001000, 0x20002000, 0x20003000, 0)),
+            Some(NRF_ERROR_INVALID_STATE),
+            "CP-mode connect fails fast (S113 scheduler wait never grants)"
+        );
+        crate::sd_evt::reset_sd_evt();
+        reset_for_test();
     }
 
     #[test]

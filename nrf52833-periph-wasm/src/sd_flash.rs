@@ -19,6 +19,13 @@ use crate::cpu::mem::Memory;
 
 pub const SVC_FLASH_PAGE_ERASE: u8 = 0x20 + 8; // 0x28, S132 nrf_soc.h
 pub const SVC_FLASH_WRITE: u8 = 0x20 + 9;      // 0x29, S132 nrf_soc.h
+/// S113 sd_evt_get (SOC_SVC_BASE_NOT_AVAILABLE 0x2C + 31). CP (S113)
+/// calls this number; the S132 number (82) sits behind the thumb
+/// dispatch's sd_evt hook. Claimed here, before that hook, only
+/// when the SD is enabled (svc16 observed) — see handle_svc.
+pub const SVC_SOC_EVT_GET_S113: u8 = 0x4B;
+/// S113 sd_app_evt_wait (SOC_SVC_BASE_NOT_AVAILABLE+21).
+pub const SVC_APP_EVT_WAIT: u8 = 0x41;
 /// micro:bit MBR/DAL flash write used by this v1.18 image: r0 = flag ptr,
 /// r1 = flash dst, r2 = RAM src, r3 = word count (observed via SVC trace).
 pub const SVC_MBR_FLASH_WRITE: u8 = 0x12;
@@ -28,7 +35,33 @@ pub const SVC_MBR_FLASH_ERASE: u8 = 0x13;
 const NRF_SUCCESS: u32 = 0;
 const NRF_ERROR_INVALID_ADDR: u32 = 16;
 const NRF_ERROR_INVALID_LENGTH: u32 = 8;
+const NRF_ERROR_NOT_FOUND: u32 = 5;
 const FLASH_PAGE_SIZE: u32 = 4096;
+/// SWI2 = SD_EVT IRQ (nrf_soc.h SD_EVT_IRQn): pended on SOC-event
+/// queueing so the app's SOC observer runs sd_evt_get.
+const SD_EVT_IRQ: i32 = 22;
+
+/// Queue a flash-operation SUCCESS — but only while the
+/// SoftDevice is enabled. With the SD disabled (MicroPython
+/// direct boot) silicon generates no event and the synchronous
+/// SVC return is the whole completion signal. With it enabled
+/// (CircuitPython/S113), the guest blocks in
+/// sd_flash_operation_wait_until_done() until its SOC observer
+/// reads FLASH_OPERATION_SUCCESS; without this the intercepted
+/// erase/write above completed silently and CP hung forever in
+/// the wait (measured: status byte IN_PROGRESS, sector erased,
+/// no SWI2 pend, PC parked in the SD wait loop).
+///
+/// SWI2 is pended lazily from the sd_app_evt_wait intercept
+/// below, not here: pending at SVC time can survive a guest
+/// reset (engine reset_cpu does not clear NVIC pendings) and
+/// re-fire inside the next boot's SD init.
+fn complete_flash_op() {
+    if !crate::sd_evt::is_enabled() {
+        return;
+    }
+    crate::sd_evt::post_flash_op(true);
+}
 
 /// Flash program follows AND semantics (a 1 bit cannot be cleared back to
 /// 1 by programming). `flash_write_byte()` relies on that: it programs
@@ -91,6 +124,7 @@ pub fn handle_svc(svc: u8, r: &[u32; 13], mem: &mut dyn Memory) -> Option<u32> {
                 program_word(mem, dst.wrapping_add(off), word);
             }
             crate::system::nvmc_set_write_open(was_open);
+            complete_flash_op();
             Some(NRF_SUCCESS)
         }
         SVC_FLASH_PAGE_ERASE => {
@@ -107,7 +141,34 @@ pub fn handle_svc(svc: u8, r: &[u32; 13], mem: &mut dyn Memory) -> Option<u32> {
             // trait extension below.
             mem.erase_flash(base, FLASH_PAGE_SIZE);
             crate::system::nvmc_set_write_open(was_open);
+            complete_flash_op();
             Some(NRF_SUCCESS)
+        }
+        SVC_APP_EVT_WAIT => {
+            // S113 sd_app_evt_wait: when an engine-queued SOC event
+            // is waiting, pend SWI2 and return at once (silicon
+            // wakes the wait loop with the event pending; the
+            // observer then runs at the next exception boundary).
+            // Empty queue falls through to the in-flash SD wait.
+            if crate::sd_evt::is_enabled() && crate::sd_evt::queue_len() > 0 {
+                if let Some(sys) = crate::try_sys() {
+                    sys.p.nvic.borrow_mut().set_intr_pending(SD_EVT_IRQ);
+                }
+                return Some(NRF_SUCCESS);
+            }
+            None
+        }
+        SVC_SOC_EVT_GET_S113 => {
+            // S113 sd_evt_get: only claim it in CP mode (svc16
+            // observed). In S132-numbering guests 0x4B is a BLE
+            // GAP SVC and must fall through untouched.
+            if !crate::sd_evt::is_enabled() {
+                return None;
+            }
+            match crate::sd_evt::handle_evt_get(mem, r[0]) {
+                Some(v) => Some(v),
+                None => Some(NRF_ERROR_NOT_FOUND),
+            }
         }
         _ => None,
     }
@@ -165,6 +226,46 @@ mod tests {
         r[3] = 1; // words
         assert_eq!(handle_svc(SVC_MBR_FLASH_WRITE, &r, &mut mem), Some(0));
         assert_eq!(mem.read32(0x0006_e000), 0x1234_5678);
+    }
+
+    #[test]
+    fn flash_ops_queue_success_only_when_sd_enabled() {
+        // CP/S113: with the SD enabled, intercepted erase/write must
+        // queue FLASH_OPERATION_SUCCESS (drained via S113 sd_evt_get
+        // SVC 0x4B) or the guest's sd_flash_operation_wait_until_done
+        // spins forever. With the SD disabled (MP direct boot) no
+        // event is generated and 0x4B is not claimed.
+        use crate::sd_evt;
+        let _g = crate::system::lock_boot();
+        sd_evt::reset_sd_evt();
+        let mut mem = FlatMemory::new(512 * 1024, 128 * 1024);
+        mem.load(&[0xff; 16], 0x0007_4000);
+        mem.load(&[0x12, 0x34, 0x56, 0x78], 0x2000_1000);
+        // Disabled: ops perform, no event, 0x4B falls through.
+        assert_eq!(handle_svc(SVC_FLASH_PAGE_ERASE, &svc_regs(0x74, 0, 0), &mut mem), Some(0));
+        assert_eq!(sd_evt::queue_len(), 0, "no event while SD disabled");
+        assert_eq!(handle_svc(SVC_SOC_EVT_GET_S113, &svc_regs(0x2000_2000, 0, 0), &mut mem), None,
+            "0x4B unclaimed while SD disabled (S132 GAP numbering)");
+        // Enabled: erase + write each queue one SUCCESS.
+        sd_evt::note_sd_enable();
+        assert_eq!(handle_svc(SVC_FLASH_PAGE_ERASE, &svc_regs(0x74, 0, 0), &mut mem), Some(0));
+        assert_eq!(handle_svc(SVC_FLASH_WRITE, &svc_regs(0x0007_4000, 0x2000_1000, 1), &mut mem), Some(0));
+        assert_eq!(sd_evt::queue_len(), 2, "erase+write queued");
+        // S113 sd_evt_get drains in order, then NOT_FOUND.
+        assert_eq!(handle_svc(SVC_SOC_EVT_GET_S113, &svc_regs(0x2000_2000, 0, 0), &mut mem), Some(0));
+        assert_eq!(mem.read16(0x2000_2000), sd_evt::SOC_EVT_FLASH_SUCCESS);
+        assert_eq!(handle_svc(SVC_SOC_EVT_GET_S113, &svc_regs(0x2000_2000, 0, 0), &mut mem), Some(0));
+        assert_eq!(handle_svc(SVC_SOC_EVT_GET_S113, &svc_regs(0x2000_2000, 0, 0), &mut mem), Some(5),
+            "empty queue reads NOT_FOUND");
+        // sd_app_evt_wait claims only with a queued event (pends
+        // SWI2 host-side; queue untouched), else falls through.
+        assert_eq!(handle_svc(SVC_APP_EVT_WAIT, &svc_regs(0, 0, 0), &mut mem), None,
+            "empty queue: evt_wait falls through to SD wait loop");
+        assert_eq!(handle_svc(SVC_FLASH_PAGE_ERASE, &svc_regs(0x74, 0, 0), &mut mem), Some(0));
+        assert_eq!(handle_svc(SVC_APP_EVT_WAIT, &svc_regs(0, 0, 0), &mut mem), Some(0),
+            "queued event: evt_wait returns at once (SWI2 pended)");
+        assert_eq!(sd_evt::queue_len(), 1, "evt_wait arm does not pop the event");
+        sd_evt::reset_sd_evt();
     }
 
     #[test]
