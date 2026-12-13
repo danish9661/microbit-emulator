@@ -2423,9 +2423,11 @@ export function tick() {
 
 /**
  * @param {number} delta
+ * @returns {number}
  */
 export function tick_n(delta) {
-    wasm.tick_n(delta);
+    const ret = wasm.tick_n(delta);
+    return ret >>> 0;
 }
 
 export function tick_peripherals() {

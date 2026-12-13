@@ -76,7 +76,10 @@ const pump = (n) => {
   wasm.tick_peripherals();
   if (wasm.is_watchdog_reset_requested()) cpu.reset_cpu(0x20020000, 0x29c51);
   if (cpu.sleeping()) {
-    wasm.tick_n(n); vt += n;
+    // tick_n slices and stops at the first newly-pending interrupt
+    // (WFE-wake semantics); account the RETURNED advance, not n.
+    const adv = wasm.tick_n(n);
+    vt += (typeof adv === "number" ? adv : n);
     if (wasm.has_pending_interrupt()) cpu.wake();
   }
   lsm.poll(cpu);

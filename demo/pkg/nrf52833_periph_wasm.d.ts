@@ -762,7 +762,7 @@ export function temp_set_celsius(c: number): void;
 
 export function tick(): void;
 
-export function tick_n(delta: number): void;
+export function tick_n(delta: number): number;
 
 export function tick_peripherals(): void;
 
@@ -1029,7 +1029,7 @@ export interface InitOutput {
     readonly spi_tap: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly temp_set_celsius: (a: number) => void;
     readonly tick: () => void;
-    readonly tick_n: (a: number) => void;
+    readonly tick_n: (a: number) => number;
     readonly tick_peripherals: () => void;
     readonly twim_complete_rxdma: (a: number, b: number, c: number) => void;
     readonly twim_complete_txdma: (a: number, b: number, c: number, d: number) => void;

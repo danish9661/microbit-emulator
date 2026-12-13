@@ -7,12 +7,20 @@ use super::Peripheral;
 /// register (SVD FORK[%s] at 0x910+4n — the second task endpoint per
 /// channel; the old "no FORK" note predates the SVD read and was wrong).
 /// Edge-triggered on the event register (once per set; firmware clears
-/// the event as usual). NOTE: TIMER COMPARE channels whose firmware
-/// never clears EVENTS_COMPARE (e.g. CODAL's TIMER2->SAADC SAMPLE scan)
-/// therefore fire only once per latch set with this model; per-match
-/// pulse dispatch was implemented, measured against CODAL display boot
-/// (all-dark matrix) and reverted — see FEATURES Edge connector.
-/// Without this, SDK examples routing TIMER->GPIOTE stall.
+/// the event as usual), with one bounded pulse extension for
+/// TIMER/RTC COMPARE endpoints: silicon PPI fires per compare-match
+/// pulse regardless of the SW latch, but CODAL firmware that never
+/// clears EVENTS_COMPARE (TIMER2->SAADC SAMPLE scan; TIMER2 IRQ is
+/// NVIC-disabled by design) starves a pure latch-edge model after the
+/// first edge (measured: pin-switch analog reads hang, take_result
+/// never re-stages). Unbounded per-match pulse dispatch for ALL
+/// channels wedged CODAL display boot (all-dark matrix, reverted
+/// twice), so configurable channels pulse-fire only while the latch
+/// has stayed continuously high across >=4 ticks with new matches
+/// arriving — i.e. provably no clearing handler exists. Firmware that
+/// clears per match (display refresh) always observes the latch fall
+/// between ticks and keeps exact latch-edge behavior.
+/// Without dispatch at all, SDK examples routing TIMER->GPIOTE stall.
 ///
 /// Fixed (pre-programmed) channels 20-31 (PS PPI table; no EEP/TEP
 /// registers — hardwired pairs, gated only by their CHEN bit):
@@ -36,8 +44,8 @@ use super::Peripheral;
 /// TIMER/RTC-sourced fixed channels dispatch per compare-match pulse
 /// (silicon pulses per match even when the SW-visible latch stays
 /// set, e.g. RTC CC0 armed INTENCLR-clr); RADIO-sourced ones use the
-/// same latch-edge as configurable channels. Configurable-channel
-/// dispatch is unchanged (CODAL wedge constraint above).
+/// same latch-edge as configurable channels. Configurable channels
+/// use the bounded stuck-latch pulse extension above.
 pub struct Ppi {
     chen: u32,
     eep: [u32; 20],
@@ -62,6 +70,12 @@ pub struct Ppi {
     fixed_pulse: [u64; 12],
     /// Last latch level per RADIO-sourced fixed channel (indices 3-7).
     fixed_edge: [bool; 12],
+    /// Last seen TIMER/RTC compare-pulse count per configurable channel
+    /// (only TIMER/RTC COMPARE EEPs are consulted; see tick()).
+    pulse_seen: [u64; 20],
+    /// Consecutive ticks the channel's event latch has read high
+    /// (pulse endpoints only; >=4 with new matches = stuck latch).
+    stuck: [u32; 20],
 }
 
 /// Fixed channel (EEP, TEP) pairs for channels 20..=31 in order (PS).
@@ -84,7 +98,8 @@ impl Default for Ppi {
     fn default() -> Self {
         Self { chen: 0, eep: [0; 20], tep: [0; 20], fork: [0; 32], chg: [0; 6], last: [false; 20],
                eep_slot: [u16::MAX; 20], tep_slot: [u16::MAX; 20], fork_slot: [u16::MAX; 20],
-               fixed_pulse: [0; 12], fixed_edge: [false; 12], }
+               fixed_pulse: [0; 12], fixed_edge: [false; 12],
+               pulse_seen: [0; 20], stuck: [0; 20], }
     }
 }
 
@@ -145,15 +160,36 @@ impl Peripheral for Ppi {
         // channels 20-31 dispatch below on every tick (the S113
         // scheduler enables only fixed channels; an early return here
         // was the Lane G merge hazard that kept TIMER0 unstarted).
+        // TIMER/RTC COMPARE pulse probe for one EEP (None for every
+        // other endpoint kind): silicon PPI is pulse-triggered per
+        // match on these; see the module doc for the bounded hybrid.
+        let pulse_at = |eep: u32| -> Option<u64> {
+            crate::peripherals::timer_nrf::compare_pulses_at(sys, eep)
+                .or_else(|| crate::peripherals::rtc_nrf::compare_pulses_at(sys, eep))
+        };
         if self.chen & 0x000F_FFFF == 0 {
             self.last = [false; 20];
+            self.stuck = [0; 20];
+            for ch in 0..20 {
+                if self.eep[ch] != 0 {
+                    if let Some(p) = pulse_at(self.eep[ch]) {
+                        self.pulse_seen[ch] = p;
+                    }
+                }
+            }
         } else {
         for ch in 0..20 {
+            let (eep, tep) = (self.eep[ch], self.tep[ch]);
+            let pulse = if eep != 0 && !in_ppi(eep) { pulse_at(eep) } else { None };
+            let prev_pulse = self.pulse_seen[ch];
+            if let Some(p) = pulse {
+                self.pulse_seen[ch] = p;
+            }
             if self.chen & (1 << ch) == 0 {
                 self.last[ch] = false;
+                self.stuck[ch] = 0;
                 continue;
             }
-            let (eep, tep) = (self.eep[ch], self.tep[ch]);
             if eep == 0 || tep == 0 || in_ppi(eep) || in_ppi(tep) {
                 continue;
             }
@@ -162,26 +198,39 @@ impl Peripheral for Ppi {
             } else {
                 sys.p.read(sys, eep, 4)
             };
-            if ev != 0 {
-                if !self.last[ch] {
-                    self.last[ch] = true;
-                    if self.tep_slot[ch] != u16::MAX {
-                        fast_write(sys, self.tep_slot[ch], tep, 1);
-                    } else {
-                        sys.p.write(sys, tep, 4, 1);
+            let lvl = ev != 0;
+            // Latch-edge fire (existing semantics), plus the bounded
+            // stuck-latch pulse fire: latch continuously high across
+            // >=4 ticks while new matches keep arriving means no
+            // clearing handler exists (CODAL TIMER2->SAADC scan), so
+            // fire coalesced once per tick like fixed channels do.
+            let mut fire = lvl && !self.last[ch];
+            if let Some(p) = pulse {
+                if lvl {
+                    self.stuck[ch] = self.stuck[ch].saturating_add(1);
+                    if self.stuck[ch] >= 4 && p > prev_pulse {
+                        fire = true;
                     }
-                    let fork = self.fork[ch];
-                    if fork != 0 && !in_ppi(fork) {
-                        if self.fork_slot[ch] != u16::MAX {
-                            fast_write(sys, self.fork_slot[ch], fork, 1);
-                        } else {
-                            sys.p.write(sys, fork, 4, 1);
-                        }
+                } else {
+                    self.stuck[ch] = 0;
+                }
+            }
+            if fire {
+                if self.tep_slot[ch] != u16::MAX {
+                    fast_write(sys, self.tep_slot[ch], tep, 1);
+                } else {
+                    sys.p.write(sys, tep, 4, 1);
+                }
+                let fork = self.fork[ch];
+                if fork != 0 && !in_ppi(fork) {
+                    if self.fork_slot[ch] != u16::MAX {
+                        fast_write(sys, self.fork_slot[ch], fork, 1);
+                    } else {
+                        sys.p.write(sys, fork, 4, 1);
                     }
                 }
-            } else {
-                self.last[ch] = false;
             }
+            self.last[ch] = lvl;
         }
         }
         // Fixed channels 20-31 (hardwired EEP/TEP, PS table above).
@@ -308,12 +357,14 @@ mod tests {
         assert!(sys.p.gpio.borrow().read_output_pin(0, 21), "PPI dispatched COMPARE->OUT");
     }
     #[test]
-    fn timer_compare_register_edge_fires_once_while_latched() {
-        // Current documented behaviour (reverted pulse dispatch broke
-        // CODAL display boot — see module doc): a TIMER COMPARE channel
-        // whose firmware never clears EVENTS_COMPARE fires once (the
-        // latch edge), then stays latched. SAADC SAMPLE staging proves
-        // exactly one dispatch across multiple match periods.
+    fn timer_compare_stuck_latch_pulse_fires_repeatedly() {
+        // Bounded stuck-latch pulse extension (module doc): a TIMER
+        // COMPARE channel whose firmware never clears EVENTS_COMPARE
+        // (CODAL TIMER2->SAADC SAMPLE scan; pin-switch analog hang)
+        // must keep firing per match on silicon. The latch-edge fire
+        // lands first; once the latch has stayed high across >=4 ticks
+        // with new matches arriving, dispatch repeats coalesced per
+        // tick. SAADC SAMPLE staging proves >=2 dispatches.
         use crate::system::{lock_boot, test_dummy_system};
         let _g = lock_boot();
         let sys = test_dummy_system();
@@ -328,7 +379,7 @@ mod tests {
         sys.p.write(&sys, 0x4001F514, 4, 0x40007004); // TEP=SAADC SAMPLE
         sys.p.write(&sys, 0x4001F504, 4, 1);
         let mut takes = 0;
-        for _ in 0..6 {
+        for _ in 0..8 {
             crate::system::INSTRUCTION_COUNT.fetch_add(2000, std::sync::atomic::Ordering::Relaxed);
             sys.tick();
             if let Some((_ptr, amt)) = crate::peripherals::saadc_nrf::take_result(&sys) {
@@ -336,7 +387,7 @@ mod tests {
                 takes += 1;
             }
         }
-        assert_eq!(takes, 1, "register-edge fires once while latch stays set, takes={takes}");
+        assert!(takes >= 2, "stuck-latch pulse extension re-fires SAMPLE, takes={takes}");
         assert_eq!(sys.p.read(&sys, 0x40008140, 4), 1, "event latch stays set throughout");
     }
     #[test]
