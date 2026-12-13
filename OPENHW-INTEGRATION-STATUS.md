@@ -88,8 +88,9 @@ by `0ca904b`) and `wt-microbit-eng-c` (`test/microbit-cpboot`, tip
 - **Pin-switch FIXED long-run (clean context)**: SAADC BUSY-after-TACQ window
   (`9208e8a`) + PPI TIMER per-match pulse dispatch (`0ca904b`/`2a8948f`;
   register-edge fired once, scan halted, AN1=0 → now AN1 128). Audit-minus-
-  audio 33/34 on the final pkg; full-audit pin1 is blocked upstream by the
-  audio ManagedBuffer-pool fault (item 1).
+  audio 33/34 on the final pkg; full-audit pin1 is blocked guest-side by
+  `music.play` never finishing (item 1 family; SAADC chain itself verified
+  working in audit context, Lane E).
 - **Compass FIXED**: calibration needs all 25 tilt-cursor cells (planar
   drive reaches 16 — probe flaw, not delivery); dwell drive completes,
   HDG Δ90° verified (`4baa114` audit gating cell).
