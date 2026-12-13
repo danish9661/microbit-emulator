@@ -210,6 +210,8 @@ impl FlatMemory {
         } else if let Some(idx) = self.extra_idx(addr) {
             let r = &self.extra[idx];
             Some(r.data[(addr - r.base) as usize])
+        } else if let Some(b) = crate::peripherals::qspi_nrf::xip_byte(addr) {
+            Some(b)
         } else {
             self.bad.set(Some(addr));
             crate::system::pend_bus_fault(addr, true);
@@ -222,6 +224,7 @@ impl FlatMemory {
     #[inline]
     fn mapped(&self, addr: u32) -> bool {
         is_periph(addr) || self.in_flash(addr) || self.in_ram(addr) || self.extra_idx(addr).is_some()
+            || crate::peripherals::qspi_nrf::xip_mapped(addr)
     }
 
     /// CCR.UNALIGN_TRP gate for multi-byte normal-memory accesses. Skipped
@@ -360,6 +363,17 @@ impl Memory for FlatMemory {
             self.watch(addr, false);
             let r = &self.extra[idx];
             r.data[(addr - r.base) as usize]
+        } else if let Some(b) = crate::peripherals::qspi_nrf::xip_byte(addr) {
+            // QSPI memory-mapped (XIP) read from the registered external
+            // flash image (52840-IP window model; see qspi_nrf).
+            if self.mpu_deny(addr, 1, false) {
+                return 0;
+            }
+            if self.acl_deny(addr) {
+                return 0;
+            }
+            self.watch(addr, false);
+            b
         } else {
             // Unmapped memory: legacy bad-address latch plus a precise
             // BusFault (silicon faults wild accesses; the 0-return alone

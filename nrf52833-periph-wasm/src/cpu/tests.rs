@@ -2875,6 +2875,24 @@ fn tail_chain_reuses_frame() {
 }
 
 #[test]
+fn qspi_xip_window_reads_registered_flash() {
+    // Memory-mapped XIP reads (+ execute fetch) against the registered
+    // external flash image at 0x12000000; beyond-image stays unmapped.
+    let _g = lock_boot();
+    crate::peripherals::qspi_nrf::qspi_clear();
+    crate::peripherals::qspi_nrf::qspi_register_flash("QSPI", &[0xDE, 0xAD, 0xBE, 0xEF, 0xAA]);
+    let mem = FlatMemory::new(512 * 1024, 128 * 1024);
+    assert_eq!(mem.read8(0x1200_0000), 0xDE);
+    assert_eq!(mem.read32(0x1200_0001), 0xAAEF_BEAD);
+    assert_eq!(mem.fetch16(0x1200_0000), 0xADDE);
+    assert!(mem.is_mapped(0x1200_0004));
+    assert!(!mem.is_mapped(0x1200_0005), "beyond image is unmapped");
+    assert_eq!(mem.read8(0x1200_0005), 0, "beyond image reads 0 via unmapped latch");
+    let _ = crate::system::take_bus_fault(); // drain the latch for later tests
+    crate::peripherals::qspi_nrf::qspi_clear();
+}
+
+#[test]
 fn sleeponexit_naps_on_thread_return() {
     let _g = lock_boot();
     let (mut cpu, mut mem) = boot(&irq_test_image(false));

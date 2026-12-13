@@ -154,6 +154,31 @@ pub fn qspi_register_flash(name: &str, data: &[u8]) {
     flash_images().lock().unwrap().insert(name.to_string(), data.to_vec());
 }
 
+/// QSPI memory-mapped (XIP) window base: external flash byte at
+/// `option::xip addr - XIP_BASE` (52840-IP layout; the 52833 has no QSPI
+/// peripheral in its PS, this borrowed model follows the IP window).
+pub const XIP_BASE: u32 = 0x1200_0000;
+/// XIP window span (128 MiB address decode; image length bounds reads).
+pub const XIP_WINDOW: u32 = 0x0800_0000;
+
+/// Byte at an XIP address from the registered "QSPI" flash image, if the
+/// address falls in the window and inside the image. Called from the CPU
+/// memory layer (data reads + instruction fetch).
+pub fn xip_byte(addr: u32) -> Option<u8> {
+    let off = addr.checked_sub(XIP_BASE)? as usize;
+    if off as u32 >= XIP_WINDOW {
+        return None;
+    }
+    let m = QSPI_FLASH.get()?;
+    let img = m.lock().ok()?;
+    img.get("QSPI")?.get(off).copied()
+}
+
+/// True when `addr` is a readable XIP byte (window + registered image).
+pub fn xip_mapped(addr: u32) -> bool {
+    xip_byte(addr).is_some()
+}
+
 /// Forget all registered images (test isolation; called by reset_globals).
 pub fn qspi_clear() {
     if let Some(m) = QSPI_FLASH.get() {
