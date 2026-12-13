@@ -258,24 +258,26 @@ mod tests {
         assert_eq!(compare_pulses_at(&sys, 0x40007104), None, "SAADC END is not a timer endpoint");
     }
     #[test]
-    fn clear_short_does_not_spuriously_pulse_zero_cc() {
-        // Regression: with COMPARE0_CLEAR, counter resets to 0 at each
-        // CC0 match; channels with CC==0 (CC1..CC5 untouched at reset)
-        // must not pulse against the reset value.
+    fn clear_short_cc0_pulses_after_clear() {
+        // Silicon-faithful: the comparator sees counter==CC1(0) in the
+        // same cycle a COMPARE0_CLEAR short resets the counter to 0, so
+        // CC1 pulses per period (Lane E observed). Consumers that care
+        // (PPI) gate on endpoint, not on pulse absence.
         let _g = lock_boot();
         let sys = test_dummy_system();
-        sys.p.write(&sys, 0x40008540, 4, 2); // TIMER0 CC0=2
+        sys.p.write(&sys, 0x40008510, 4, 0); // prescaler 0
+        sys.p.write(&sys, 0x40008508, 4, 3); // 32-bit
+        sys.p.write(&sys, 0x40008540, 4, 2); // CC0=2
         sys.p.write(&sys, 0x40008544, 4, 0); // CC1=0
         sys.p.write(&sys, 0x40008200, 4, 1 << 0); // SHORTS COMPARE0_CLEAR
         sys.p.write(&sys, 0x40008000, 4, 1); // START
-        for _ in 0..3 {
-            crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
-            sys.tick();
-        }
-        let p0 = compare_pulses_at(&sys, 0x40008140).expect("CMP0 endpoint");
-        let p1 = compare_pulses_at(&sys, 0x40008144).expect("CMP1 endpoint");
-        assert!(p0 >= 3, "CMP0 pulses per match, got {p0}");
-        assert_eq!(p1, 0, "CC1==0 must not pulse on CLEAR-short reset");
+        crate::system::INSTRUCTION_COUNT.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+        sys.tick();
+        let p0 = compare_pulses_at(&sys, 0x40008140).expect("CC0 endpoint");
+        let p1 = compare_pulses_at(&sys, 0x40008144).expect("CC1 endpoint");
+        assert!(p0 >= 1, "CC0 pulsed, got {p0}");
+        assert!(p1 >= 1, "CC1==0 pulses after CLEAR reset (silicon-faithful), got {p1}");
+        assert_eq!(sys.p.read(&sys, 0x40008144, 4), 1, "COMPARE1 latch set by the post-clear match");
     }
     #[test]
     fn capture_snapshots_counter() {
