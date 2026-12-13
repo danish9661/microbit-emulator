@@ -2475,6 +2475,51 @@ fn fpu_nested_frames() {
 }
 
 #[test]
+fn fpu_nested_lazy_return_preserves_live_sregs() {
+    // Regression (CODAL speaker synth pull): outer handler has already
+    // stacked its frame (LSPACT=0); a nested handler that never touches
+    // the FPU returns lazy (LSPACT=1) — its frame S slots are stale
+    // stack. The nested return must NOT eagerly restore S0-S15 from
+    // those slots (the decision sample must precede the fp_stack pop
+    // that restores the outer LSPACT=0).
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../blinky/blinky_nrf.bin"));
+    let sys = crate::sys();
+    mem.write32(0xE000ED88, 0x00F0_0000);
+    cpu.regs.s[0] = 0x1111_1111;
+    cpu.regs.s[15] = 777;
+    cpu.regs.control |= 4; // FPCA: thread uses the FPU
+    cpu.take_exception(sys, &mut mem, -2); // outer PendSV (lazy reserve)
+    let outer_lr = cpu.regs.r[14];
+    assert_eq!(outer_lr, 0xFFFF_FFE9);
+    // Outer handler first FP use: stacks thread S regs, LSPACT clears.
+    mem.write16(0x20002000, 0xEEB7);
+    mem.write16(0x20002002, 0x0A00);
+    cpu.regs.r[15] = 0x20002001;
+    cpu.run(sys, &mut mem, 1);
+    no_fault(&cpu, &mem);
+    assert_eq!(sys.p.read(sys, 0xE000EF34, 4) & 1, 0, "outer stacked");
+    // Outer handler live FP work product in s15 (synth phase index).
+    cpu.regs.s[15] = 949;
+    cpu.take_exception(sys, &mut mem, -1); // inner SysTick (lazy reserve)
+    let inner_lr = cpu.regs.r[14];
+    let inner_base = cpu.regs.r[13];
+    // Poison the inner frame's S slots with stale stack garbage.
+    mem.write32(inner_base.wrapping_add(32 + 60), 0x0005_2913);
+    mem.write32(inner_base.wrapping_add(32), 0xDEAD_BEEF);
+    // Inner handler never touches the FPU; return must preserve live S.
+    assert!(cpu.exception_return(sys, &mut mem, inner_lr, 0x2000_2000));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.s[15], 949, "lazy nested return preserves live s15");
+    assert_eq!(cpu.regs.s[0], 0x3F80_0000, "lazy nested return preserves live s0");
+    // Outer return: eager restore of the thread's stacked values.
+    assert!(cpu.exception_return(sys, &mut mem, outer_lr, 0x2000_2000));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.s[15], 777, "thread s15 restored");
+    assert_eq!(cpu.regs.s[0], 0x1111_1111, "thread s0 restored");
+}
+
+#[test]
 fn fpu_rmode_arith() {
     // Directed rounding via VMSR RMode (vmsr=EEE1 0A10): 1.0 + 2^-24 is
     // exact-tie-ish — RNE gives 1.0 (even), +inf gives nextUp, -inf/zero
