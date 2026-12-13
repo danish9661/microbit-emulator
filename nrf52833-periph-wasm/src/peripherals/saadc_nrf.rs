@@ -282,6 +282,18 @@ impl Peripheral for Saadc {
     }
 }
 
+/// SAADC slot via the registration-time cache (Lane H): the
+/// take/complete/inject helpers below run per host pump and used to
+/// linear-scan every slot for `start == 0x40007000`. Borrow/downcast
+/// failure maps to None, exactly as the scan's early returns did
+/// (P108 try_borrow discipline preserved).
+fn with_saadc<R>(sys: &System, f: impl FnOnce(&mut Saadc) -> R) -> Option<R> {
+    let slot = sys.p.peripherals.get(sys.p.saadc_slot()?)?;
+    let mut b = slot.peripheral.try_borrow_mut().ok()?;
+    let s = b.as_any_mut().downcast_mut::<Saadc>()?;
+    Some(f(s))
+}
+
 /// Host injects the analog source for one SAADC channel, in raw 12-bit
 /// result counts. The value is visible immediately through CH[n].RESULT
 /// (CODAL/MicroPython reads that register *before* triggering a new
@@ -291,74 +303,46 @@ pub fn set_analog_count(sys: &System, ch: usize, count: u16) {
     if ch >= 8 {
         return;
     }
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4000_7000 {
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if let Some(s) = b.as_any_mut().downcast_mut::<Saadc>() {
-                s.analog_count[ch] = count;
-                s.ch_result[ch] = count;
-            }
-            return;
-        }
-    }
+    let _ = with_saadc(sys, |s| {
+        s.analog_count[ch] = count;
+        s.ch_result[ch] = count;
+    });
 }
 
 /// Take a staged RESULT transfer (ptr, maxcnt); None when idle.
 pub fn take_result(sys: &System) -> Option<(u32, u32)> {
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4000_7000 {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            if let Some(s) = b.as_any_mut().downcast_mut::<Saadc>() {
-                // Conversion latency: the offer is takeable only after the
-                // samples would really finish (silicon order — see SAMPLE
-                // arm). An early take sees nothing staged; the transfer is
-                // still converting, not lost.
-                if s.res_pending
-                    && crate::system::instruction_count() >= s.res_ready_at
-                {
-                    s.res_pending = false;
-                    return Some((s.res_ptr, s.res_maxcnt));
-                }
-                return None;
-            }
-            return None;
+    // try_borrow_mut (P108 family): take/complete paths re-enter
+    // via read/write/tick while borrowed; drop instead of panic.
+    with_saadc(sys, |s| {
+        // Conversion latency: the offer is takeable only after the
+        // samples would really finish (silicon order — see SAMPLE
+        // arm). An early take sees nothing staged; the transfer is
+        // still converting, not lost.
+        if s.res_pending && crate::system::instruction_count() >= s.res_ready_at {
+            s.res_pending = false;
+            Some((s.res_ptr, s.res_maxcnt))
+        } else {
+            None
         }
-    }
-    None
+    })
+    .flatten()
 }
 
 /// Complete RESULT: driver wrote `amount` samples to RAM at PTR.
 /// END (bit 1) + DONE (bit 2) IRQs pended per INTEN (SVD ground truth).
 pub fn complete_result(sys: &System, amount: u32) {
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4000_7000 {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if let Some(s) = b.as_any_mut().downcast_mut::<Saadc>() {
-                s.res_amount = amount;
-                s.ev_end = true;
-                s.ev_done = true;
-                s.ev_resultdone = true;
-                s.busy = false;
-                if s.intenset & 0xE != 0 {
-                    sys.p.nvic.borrow_mut().set_intr_pending(7);
-                }
-            }
-            return;
+    // try_borrow_mut (P108 family): take/complete paths re-enter
+    // via read/write/tick while borrowed; drop instead of panic.
+    let _ = with_saadc(sys, |s| {
+        s.res_amount = amount;
+        s.ev_end = true;
+        s.ev_done = true;
+        s.ev_resultdone = true;
+        s.busy = false;
+        if s.intenset & 0xE != 0 {
+            sys.p.nvic.borrow_mut().set_intr_pending(7);
         }
-    }
+    });
 }
 
 /// Report one converted sample for limit monitoring: the driver converted
@@ -367,29 +351,20 @@ pub fn complete_result(sys: &System, amount: u32) {
 /// signed) and raises LIMITH/LIMITL + IRQ. Values strictly inside the
 /// window raise nothing.
 pub fn check_limits(sys: &System, ch: usize, value: i16) {
-    for slot in &sys.p.peripherals {
-        if slot.start == 0x4000_7000 {
-            // try_borrow_mut (P108 family): take/complete paths re-enter
-            // via read/write/tick while borrowed; drop instead of panic.
-            let mut b = match slot.peripheral.try_borrow_mut() {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            if let Some(s) = b.as_any_mut().downcast_mut::<Saadc>() {
-                if ch >= 8 {
-                    return;
-                }
-                if value > s.ch_limhi[ch] {
-                    s.ev_limith[ch] = true;
-                    s.fire(sys, 1 << (6 + 2 * ch as u32));
-                } else if value < s.ch_limlo[ch] {
-                    s.ev_limitl[ch] = true;
-                    s.fire(sys, 1 << (7 + 2 * ch as u32));
-                }
-            }
-            return;
-        }
+    if ch >= 8 {
+        return;
     }
+    // try_borrow_mut (P108 family): take/complete paths re-enter
+    // via read/write/tick while borrowed; drop instead of panic.
+    let _ = with_saadc(sys, |s| {
+        if value > s.ch_limhi[ch] {
+            s.ev_limith[ch] = true;
+            s.fire(sys, 1 << (6 + 2 * ch as u32));
+        } else if value < s.ch_limlo[ch] {
+            s.ev_limitl[ch] = true;
+            s.fire(sys, 1 << (7 + 2 * ch as u32));
+        }
+    });
 }
 
 #[cfg(test)]
