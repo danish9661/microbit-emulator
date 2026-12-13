@@ -97,10 +97,30 @@ pub fn tick() {
 }
 
 #[wasm_bindgen]
-pub fn tick_n(delta: u32) {
+pub fn tick_n(delta: u32) -> u32 {
     use std::sync::atomic::Ordering;
-    system::INSTRUCTION_COUNT.fetch_add(delta as u64, Ordering::Relaxed);
-    sys().tick();
+    // Advance virtual time in slices, stopping at the first slice
+    // that pends an interrupt. Hosts call tick_n while the CPU is
+    // asleep (WFI); on silicon the core wakes at the first IRQ, so
+    // time must not jump over it: a single coarse jump (measured
+    // Lane G: tick_n(20000) over the S113 scheduler's 70-tick
+    // TIMER0 compare) made the waking handler capture TIMER0
+    // ~1250 ticks late, tripping the SoftDevice's own lateness
+    // assert (svc#0xFF at SD 0x17826) -> CP safe-mode reset loop.
+    // Returns the amount actually advanced; hosts that ignore it
+    // re-call tick_n next pump as before.
+    const SLICE: u32 = 1000;
+    let mut advanced: u32 = 0;
+    while advanced < delta {
+        let step = (delta - advanced).min(SLICE);
+        system::INSTRUCTION_COUNT.fetch_add(step as u64, Ordering::Relaxed);
+        advanced += step;
+        sys().tick();
+        if sys().p.nvic.borrow().has_pending() {
+            break;
+        }
+    }
+    advanced
 }
 
 #[wasm_bindgen]

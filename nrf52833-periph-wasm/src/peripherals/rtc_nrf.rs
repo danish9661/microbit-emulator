@@ -25,6 +25,13 @@ pub struct RtcNrf {
     evten: u32,
     last_tick: u64,
     frac: u64,
+    /// Per-CC compare-match pulse counter (PPI fixed channels 28-31
+    /// are pulsed per RTC0 COMPARE0 match on silicon, independent of
+    /// the EVENTS_COMPARE latch staying set until SW clears it — the
+    /// S113 scheduler arms CC0 with INTENCLR, so its handler never
+    /// clears the latch and a level-edge consumer would fire once
+    /// ever; measured Lane G: EV_CMP0 latched=1 all boot).
+    cmp_pulses: [u64; 4],
 }
 
 impl RtcNrf {
@@ -39,6 +46,7 @@ impl RtcNrf {
             irq, running: false, counter: 0, prescaler: 0, cc: [0; 4],
             ev_tick: false, ev_ovrflw: false, ev_compare: [false; 4],
             intenset: 0, evten: 0, last_tick: instruction_count(), frac: 0,
+            cmp_pulses: [0; 4],
         }))
     }
     fn advance(&mut self, sys: &System) {
@@ -84,6 +92,7 @@ impl RtcNrf {
                 for i in 0..4 {
                     if dists[i] == dseg {
                         self.ev_compare[i] = true;
+                        self.cmp_pulses[i] += 1;
                         if self.intenset & (1 << (16 + i)) != 0 {
                             sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
                         }
@@ -101,6 +110,25 @@ impl RtcNrf {
             sys.p.nvic.borrow_mut().set_intr_pending(self.irq);
         }
     }
+}
+
+/// Compare-match pulse count for an RTC EVENTS_COMPARE[n] address
+/// (PPI fixed-channel endpoint decode). try_borrow_mut (P108 family:
+/// PPI tick holds the PPI borrow while probing RTCs; drop on contention).
+pub fn compare_pulses_at(sys: &System, eep: u32) -> Option<u64> {
+    let base = eep & !0xFFF;
+    let offset = eep - base;
+    if !(0x140..=0x14C).contains(&offset) || (offset - 0x140) % 4 != 0 {
+        return None;
+    }
+    let idx = ((offset - 0x140) >> 2) as usize;
+    for slot in &sys.p.peripherals {
+        if slot.start == base {
+            let mut b = slot.peripheral.try_borrow_mut().ok()?;
+            return b.as_any_mut().downcast_mut::<RtcNrf>().map(|r| r.cmp_pulses[idx]);
+        }
+    }
+    None
 }
 
 impl Peripheral for RtcNrf {

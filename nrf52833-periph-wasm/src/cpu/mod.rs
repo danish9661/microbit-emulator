@@ -606,7 +606,8 @@ impl Cpu {
         // inside the handler leaves it at the nested frame's SP — the
         // outer return would unstack handler locals as the thread frame
         // (measured: CODAL speaker IRQ33 preempted by IRQ2/RTC0, outer
-        // return resumed into a heap ManagedBuffer, PC=0x200156bc).
+        // return resumed into a heap ManagedBuffer, PC=0x200156bc; also
+        // Lane G on CP/S113 SWI2 handler -> stacked pc=0).
         // The FP variants (ED/E9) select the same bank as their FType=1
         // twins; F1/E1 always unstack from MSP (handler mode runs on MSP).
         let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
