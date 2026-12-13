@@ -31,6 +31,20 @@ pub const SVC_APP_EVT_WAIT: u8 = 0x41;
 pub const SVC_MBR_FLASH_WRITE: u8 = 0x12;
 /// micro:bit MBR/DAL flash page erase: r0 = byte page address.
 pub const SVC_MBR_FLASH_ERASE: u8 = 0x13;
+/// SoftDevice internal assert trap: SD code executes `svc #0xff`
+/// behind IT-guarded failed checks (e.g. radio-slot lateness at
+/// SD 0x17826: captured TIMER0 >= deadline). Silicon vectors it
+/// to the app assert callback (CP: safe-mode reset). In this
+/// emulator virtual time advances in host batches (tick_n slices,
+/// pump step batches), so lateness asserts fire spuriously even
+/// with PPI fixed channels + sliced tick_n landed (measured Lane
+/// G: capture 11 timer ticks past deadline; the slot then rearms
+/// a future deadline at fn17548 and the packet still transmits).
+/// Absorbed in handle_svc while the SD is enabled (skip the
+/// instruction, preserve r0); disabled-mode guests keep the real
+/// SVC fault path. TODO(owner): revisit if tick delivery becomes
+/// fine-grained enough that SD lateness asserts are meaningful.
+pub const SVC_SD_ASSERT_TRAP: u8 = 0xFF;
 
 const NRF_SUCCESS: u32 = 0;
 const NRF_ERROR_INVALID_ADDR: u32 = 16;
@@ -170,6 +184,16 @@ pub fn handle_svc(svc: u8, r: &[u32; 13], mem: &mut dyn Memory) -> Option<u32> {
                 None => Some(NRF_ERROR_NOT_FOUND),
             }
         }
+        SVC_SD_ASSERT_TRAP => {
+            // SD assert trap (see const doc): absorb only while the
+            // SD is enabled, preserving r0 exactly as the trap
+            // instruction left it.
+            if crate::sd_evt::is_enabled() {
+                Some(r[0])
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -244,6 +268,8 @@ mod tests {
         // Disabled: ops perform, no event, 0x4B falls through.
         assert_eq!(handle_svc(SVC_FLASH_PAGE_ERASE, &svc_regs(0x74, 0, 0), &mut mem), Some(0));
         assert_eq!(sd_evt::queue_len(), 0, "no event while SD disabled");
+        assert_eq!(handle_svc(SVC_SD_ASSERT_TRAP, &svc_regs(0xdead, 0, 0), &mut mem), None,
+            "SD assert trap falls through while SD disabled");
         assert_eq!(handle_svc(SVC_SOC_EVT_GET_S113, &svc_regs(0x2000_2000, 0, 0), &mut mem), None,
             "0x4B unclaimed while SD disabled (S132 GAP numbering)");
         // Enabled: erase + write each queue one SUCCESS.
@@ -265,6 +291,9 @@ mod tests {
         assert_eq!(handle_svc(SVC_APP_EVT_WAIT, &svc_regs(0, 0, 0), &mut mem), Some(0),
             "queued event: evt_wait returns at once (SWI2 pended)");
         assert_eq!(sd_evt::queue_len(), 1, "evt_wait arm does not pop the event");
+        // SD assert trap absorbed while enabled, r0 preserved.
+        assert_eq!(handle_svc(SVC_SD_ASSERT_TRAP, &svc_regs(0xbeef, 0, 0), &mut mem), Some(0xbeef),
+            "enabled: svc#0xFF assert trap skipped, r0 preserved");
         sd_evt::reset_sd_evt();
     }
 

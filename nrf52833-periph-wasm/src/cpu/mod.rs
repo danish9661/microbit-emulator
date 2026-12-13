@@ -600,8 +600,14 @@ impl Cpu {
         // values — a PendSV task switch updates PSP mid-handler). The FP
         // variants (ED/E9) select the same bank as their FType=1 twins;
         // F1/E1 always unstack from MSP (handler mode runs on MSP).
+        // The MSP side must use the LIVE r13, not the bank copy: handler
+        // PUSH/POP move r13 while the run loop leaves regs.msp stale in
+        // handler mode, so a handler that pushes, takes a nested
+        // exception, pops and returns would unstack 12+ bytes low
+        // (measured Lane G on CP/S113 SWI2 handler -> stacked pc=0).
+        // read_msp() is r13 in handler mode and the bank in thread mode.
         let to_psp = exc == EXC_RETURN_PSP || exc == EXC_RETURN_PSP_FP;
-        let mut sp = if to_psp { self.regs.psp } else { self.regs.msp };
+        let mut sp = if to_psp { self.regs.psp } else { self.read_msp() };
         // Pop the returning entry's saved state first (its IT/FP context is
         // done; the outer frame owns the model FP state again). The FP pop
         // is unconditional: every take pushes exactly one save, so every

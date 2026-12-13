@@ -2422,6 +2422,56 @@ fn fpu_no_fpca_unchanged() {
 }
 
 #[test]
+fn nested_return_unstacks_from_live_r13_after_handler_push() {
+    // Regression (Lane G, measured on CircuitPython/S113): a handler
+    // that PUSHes registers moves r13 below the MSP bank copy (the
+    // run loop only syncs banks in thread mode). exception_return
+    // unstacked from the stale regs.msp, so after a nested SVC/IRQ
+    // return + outer POP, the outer return read its frame 12 bytes
+    // low (stacked pc = garbage/0 -> HardFault -> safe-mode loop).
+    // CP's SWI2 handler pushes, then calls sd_ble_evt_get nested —
+    // every BLE event delivery hit this. Unstack must use live r13.
+    let _g = lock_boot();
+    let (mut cpu, mut mem) = boot(include_bytes!("../../../blinky/blinky_nrf.bin"));
+    let sys = crate::sys();
+    let sp0 = cpu.regs.r[13];
+    cpu.regs.r[0] = 0xAAAA_0001;
+    cpu.regs.r[15] = 0x2000_2001;
+    cpu.take_exception(sys, &mut mem, 8); // outer TIMER0 IRQ, thread->handler
+    let outer_lr = cpu.regs.r[14];
+    assert_eq!(outer_lr, 0xFFFF_FFF9);
+    let outer_frame_sp = cpu.regs.r[13];
+    // Outer handler PUSH {r4,r5,r6}: r13 moves, MSP bank does not.
+    cpu.regs.r[13] = cpu.regs.r[13].wrapping_sub(12);
+    mem.write32(cpu.regs.r[13], 0xBBBB_0002);
+    mem.write32(cpu.regs.r[13].wrapping_add(4), 0xBBBB_0003);
+    mem.write32(cpu.regs.r[13].wrapping_add(8), 0xBBBB_0004);
+    cpu.regs.r[0] = 0xCCCC_0010;
+    cpu.take_exception(sys, &mut mem, -5); // nested SVC, handler->handler
+    let inner_lr = cpu.regs.r[14];
+    assert_eq!(inner_lr, 0xFFFF_FFF1, "nested return targets outer handler");
+    // Inner handler PUSH {r4,lr}, clobbers r0, POPs, returns.
+    cpu.regs.r[13] = cpu.regs.r[13].wrapping_sub(8);
+    mem.write32(cpu.regs.r[13], 0xDDDD_0005);
+    mem.write32(cpu.regs.r[13].wrapping_add(4), 0xDDDD_0006);
+    cpu.regs.r[0] = 0xEEEE_0020;
+    cpu.regs.r[13] = cpu.regs.r[13].wrapping_add(8);
+    assert!(cpu.exception_return(sys, &mut mem, inner_lr, 0x2000_2000));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 0xCCCC_0010, "outer-live r0 restored by nested return");
+    assert_eq!(cpu.regs.r[13], outer_frame_sp.wrapping_sub(12), "outer pushed SP live again");
+    // Outer handler POPs, then BX LR to thread.
+    cpu.regs.r[13] = cpu.regs.r[13].wrapping_add(12);
+    assert_eq!(cpu.regs.r[13], outer_frame_sp);
+    assert!(cpu.exception_return(sys, &mut mem, outer_lr, 0x2000_2000));
+    no_fault(&cpu, &mem);
+    assert_eq!(cpu.regs.r[0], 0xAAAA_0001, "thread r0 restored from outer frame (not push slots)");
+    assert_eq!(cpu.regs.r[13], sp0, "SP restored to thread value");
+    assert_eq!(cpu.regs.r[15] & !1, 0x2000_2000, "thread PC restored from the true frame");
+    assert_eq!(cpu.ipsr, 0, "back in thread mode");
+}
+
+#[test]
 fn fpu_nested_frames() {
     // Outer PendSV reserve, inner SysTick reserve, inner use+return, outer
     // use+return — every S modification goes through a real FPU snippet
