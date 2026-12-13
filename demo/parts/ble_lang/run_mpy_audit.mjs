@@ -335,17 +335,11 @@ for (const mn of ["bluetooth"]) {
     cell("compass HDG2/HDG3 differ ~90deg on x/y field swap", delta >= 80 && delta <= 100, `HDG2=${h2} HDG3=${h3} delta=${delta}`);
   }
 }
-  // audio.play(wait=True): blocks until playback completes; never returns
-  // within 30k pumps (9.4s virtual). Root cause (engine PWM model): the
-  // CODAL speaker streams via SEQEND ping-pong refill (NRF52PWM tryPull);
-  // instant completion + pair auto-chain stalls it after the first pair,
-  // and every restart variant tried (timed cadence, deferred restart on
-  // SEQEND-clear/tick) desyncs its ManagedBuffer pool — synth pull
-  // HardFaults (precise BusFault, BFAR = sample data as pointer). Guest
-  // stays alive and PWM state is observable; only completion signalling
-  // (expression-active count) never clears. XFAIL with that evidence.
+  // audio.play(wait=True): gating cell (was XFAIL). Completion path:
+  // timed PWM1 playback (SEQ1 stride 0x20, latched PTR/CNT, anchored
+  // pair chaining) + CPU nested-return fixes — see FEATURES Speaker.
   const r2 = execRepl("audio.play(Sound.HAPPY)\nprint('AUDWAITOK')", 30000);
-  cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK"), r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)", true);
+  cell("audio.play(wait=True) returns", r2.out.includes("AUDWAITOK") && r2.complete, r2.complete ? grab(r2.out, /AUDWAITOK|Error.*/) : "no return within 30000 pumps (9.4s virtual)");
 }
 cell("fault-free", cpu.fault_pc() === 0xffffffff, `fault=${cpu.fault_pc().toString(16)}`);
 Date.now = realNow;
