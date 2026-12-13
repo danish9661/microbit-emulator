@@ -7,42 +7,42 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 <!-- chip-matrix:begin -->
 ✅ works &nbsp;·&nbsp; ⏳ on the chip, not emulated yet &nbsp;·&nbsp; — not on this chip
 
-| | micro:bit V1 (nRF51822) | micro:bit V2 (nRF52833) |
-|---|:---:|:---:|
-| CPU | — | ✅ Cortex-M4F @ 64 MHz |
-| **Board hardware** | | |
-| 5×5 LED matrix | — | ✅ |
-| Buttons A/B | — | ✅ |
-| Touch logo | — | ✅ pin level (capacitive sensing ⏳) |
-| Accelerometer (LSM303AGR) | — | ✅ values, tilt, freefall, shake |
-| Gyroscope | — | — (no gyro fitted) |
-| Compass (LSM303AGR mag) | — | ✅ data path + `heading()` calibration (dwell-drive audit cell) |
-| Temperature (die) | — | ✅ |
-| Light sensor (matrix pins) | — | ⏳ API returns, accuracy unproven |
-| Speaker / music tones | — | ✅ tones · ⏳ `wait=True` completion |
-| Microphone (PDM) | — | ✅ |
-| Edge connector GPIO | — | ✅ |
-| ADC (SAADC) | — | ✅ incl. channel switching |
-| PWM | — | ✅ duty/frequency readback |
-| I2C (internal + edge) | — | ✅ |
-| SPI | — | ✅ |
-| UART (console) | — | ✅ |
-| **Wireless** | | |
-| Radio (802.15.4-class, bare-metal) | — | ✅ TX/RX loopback |
-| Bluetooth LE (S132 SVC face) | — | ✅ GAP/GATT, pairing, virtual air + Bumble bridge |
-| NFC | — | ✅ pin-route model |
-| **Clocks and power** | | |
-| RTC / TIMER / SysTick / DWT timing | — | ✅ pace-gated (see below) |
-| Sleep / WFI + fast-forward | — | ✅ |
-| Watchdog | — | ✅ |
-| USB device | — | ✅ model (CP on V2 uses KL27 for USB; nRF USBD not enabled by CP firmware) |
-| KL27 interface MCU | — | ✅ host protocol model (UIPM/FLASH; see KL27 section) |
-| QSPI flash (64 Mbit) | — | ✅ indirect DMA + custom instructions · ⏳ XIP window |
-| I2S audio | — | ✅ DMA RX/TX (proof-tested) |
+| | micro:bit V2 (nRF52833) |
+|---|:---:|
+| CPU | ✅ Cortex-M4F @ 64 MHz |
+| **Board hardware** | |
+| 5×5 LED matrix | ✅ |
+| Buttons A/B | ✅ |
+| Touch logo | ✅ pin level (capacitive sensing ⏳) |
+| Accelerometer (LSM303AGR) | ✅ values, tilt, freefall, shake |
+| Gyroscope | — (no gyro fitted) |
+| Compass (LSM303AGR mag) | ✅ data path + `heading()` calibration (dwell-drive audit cell) |
+| Temperature (die) | ✅ |
+| Light sensor (matrix pins) | ⏳ API returns, accuracy unproven |
+| Speaker / music tones | ✅ tones · ⏳ `wait=True` completion |
+| Microphone (PDM) | ✅ |
+| Edge connector GPIO | ✅ |
+| ADC (SAADC) | ✅ incl. channel switching |
+| PWM | ✅ duty/frequency readback |
+| I2C (internal + edge) | ✅ |
+| SPI | ✅ |
+| UART (console) | ✅ |
+| **Wireless** | |
+| Radio (802.15.4-class, bare-metal) | ✅ TX/RX loopback |
+| Bluetooth LE (S132 SVC face) | ✅ GAP/GATT, pairing, virtual air + Bumble bridge |
+| NFC | ✅ pin-route model |
+| **Clocks and power** | |
+| RTC / TIMER / SysTick / DWT timing | ✅ pace-gated (see below) |
+| Sleep / WFI + fast-forward | ✅ |
+| Watchdog | ✅ |
+| USB device | ✅ model (CP on V2 uses KL27 for USB; nRF USBD not enabled by CP firmware) |
+| KL27 interface MCU | ✅ host protocol model (UIPM/FLASH; see KL27 section) |
+| QSPI flash (64 Mbit) | ✅ indirect DMA + custom instructions · ⏳ XIP window |
+| I2S audio | ✅ DMA RX/TX (proof-tested) |
 
 <!-- chip-matrix:end -->
 
-- This engine targets **micro:bit V2 / V2.2 (nRF52833, Cortex-M4F) only**. V1 (nRF51822) is out of scope: different SoC, no speaker/microphone, different SoftDevice.
+- This engine targets **micro:bit V2 / V2.2 (nRF52833, Cortex-M4F) only**.
 - Every ✅ below names the test that proves it. No ✅ without evidence.
 
 ## Chips
@@ -50,7 +50,6 @@ This page lists what works on each micro:bit board and what is not emulated yet.
 | Board | SoC | Notes |
 |------|-----|-------|
 | micro:bit V2 | nRF52833 (Cortex-M4F, 64 MHz, 512 KB flash, 128 KB RAM) | LSM303AGR accel+mag on internal I2C, KL27 interface MCU, 64 Mbit QSPI flash, speaker, microphone, touch logo. This emulator runs real V2 firmware images (MicroPython, MakeCode/CODAL, CircuitPython app, bare-metal GCC proofs) at flash `0x0`. |
-| micro:bit V1 | nRF51822 (Cortex-M0+) | Not targeted by this engine. |
 
 Every firmware start mimics silicon boot: MBR → SoftDevice (when present in the image) → application vector table, with UICR words installed. Stock images boot via the direct-app recipe used by the bench (`demo/index.html`): MBR parameters at `0x20000000`, reset to the app table at `0x1C000` (MicroPython/MakeCode) or `0x27000` (CircuitPython).
 
